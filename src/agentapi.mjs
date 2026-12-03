@@ -10,6 +10,7 @@ import {
   markMessagePushed,
   formatMessagesForPrompt,
   formatCliCommand,
+  parseTimestampMs,
 } from './store.mjs';
 
 /**
@@ -158,9 +159,9 @@ export async function discoverAndSyncPeers({ pageSize = 25, maxMetadataLookups =
   const topLevel = conversations
     .filter((c) => c?.id && !c?.metadata?.parentConversationId)
     .sort((a, b) => {
-      const ta = String(a?.state?.updateTime || a?.metadata?.createTime || '');
-      const tb = String(b?.state?.updateTime || b?.metadata?.createTime || '');
-      return tb.localeCompare(ta);
+      const ta = a?.state?.updateTime || a?.metadata?.createTime || '';
+      const tb = b?.state?.updateTime || b?.metadata?.createTime || '';
+      return parseTimestampMs(tb) - parseTimestampMs(ta);
     });
 
   let metadataLookups = 0;
@@ -250,19 +251,19 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  */
 export async function tryNativePushForMessage(
   message,
-  { explicitConversationId, targetPeer } = {}
+  { explicitConversationId, targetPeer, alreadySynced = false } = {}
 ) {
-  let resolvedPeer = targetPeer || resolvePeer(message.toResolvedPeerId || message.to);
-  let convId =
+  const isDirectUuid = UUID_RE.test(String(message.to || '').trim());
+
+  if (!explicitConversationId && !isDirectUuid && !alreadySynced && hasAgentApiEnv()) {
+    await discoverAndSyncPeers({ pageSize: 15, maxMetadataLookups: 5 });
+  }
+
+  const resolvedPeer = (!alreadySynced && hasAgentApiEnv() ? null : targetPeer) || resolvePeer(message.toResolvedPeerId || message.to);
+  const convId =
     explicitConversationId ||
     resolvedPeer?.conversationId ||
-    (UUID_RE.test(String(message.to || '').trim()) ? String(message.to).trim() : null);
-
-  if (!convId && hasAgentApiEnv()) {
-    await discoverAndSyncPeers();
-    resolvedPeer = resolvePeer(message.toResolvedPeerId || message.to);
-    convId = resolvedPeer?.conversationId || null;
-  }
+    (isDirectUuid ? String(message.to).trim() : null);
 
   if (!convId) {
     return {

@@ -195,6 +195,16 @@ function dedupeAliases(candidates) {
   return out;
 }
 
+/**
+ * Parse ISO / RFC3339 / RFC3339Nano timestamps safely into epoch milliseconds.
+ */
+export function parseTimestampMs(ts) {
+  if (!ts) return 0;
+  const normalized = String(ts).trim().replace(/(\.\d{3})\d+/, '$1');
+  const ms = Date.parse(normalized);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
 function mergeKnownConversations(existingList, incoming) {
   const map = new Map();
   if (Array.isArray(existingList)) {
@@ -214,7 +224,7 @@ function mergeKnownConversations(existingList, incoming) {
     });
   }
   return [...map.values()]
-    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+    .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
     .slice(0, 5);
 }
 
@@ -225,9 +235,9 @@ function pickBestCandidate(candidates) {
     if (Boolean(a.watching) !== Boolean(b.watching)) {
       return a.watching ? -1 : 1;
     }
-    const actA = String(a.conversationUpdatedAt || a.lastActivityAt || a.lastSeenAt || '');
-    const actB = String(b.conversationUpdatedAt || b.lastActivityAt || b.lastSeenAt || '');
-    return actB.localeCompare(actA);
+    const actA = a.conversationUpdatedAt || a.lastActivityAt || a.lastSeenAt || '';
+    const actB = b.conversationUpdatedAt || b.lastActivityAt || b.lastSeenAt || '';
+    return parseTimestampMs(actB) - parseTimestampMs(actA);
   })[0];
 }
 
@@ -354,7 +364,7 @@ export function registerPeer({
     fileExisting?.conversationId &&
     existingUpdatedAt &&
     incomingUpdatedAt &&
-    incomingUpdatedAt < existingUpdatedAt
+    parseTimestampMs(incomingUpdatedAt) < parseTimestampMs(existingUpdatedAt)
   ) {
     shouldUpdateConv = false;
   }
@@ -403,7 +413,7 @@ export function registerPeer({
   ]);
 
   const lastActivityAt =
-    mergedConversationUpdatedAt && mergedConversationUpdatedAt > now
+    mergedConversationUpdatedAt && parseTimestampMs(mergedConversationUpdatedAt) > parseTimestampMs(now)
       ? mergedConversationUpdatedAt
       : mergedConversationUpdatedAt || fileExisting?.lastActivityAt || now;
 
@@ -533,9 +543,9 @@ export function listPeers() {
   });
 
   enriched.sort((a, b) => {
-    const actA = String(a.conversationUpdatedAt || a.lastSeenAt || '');
-    const actB = String(b.conversationUpdatedAt || b.lastSeenAt || '');
-    return actB.localeCompare(actA);
+    const actA = a.conversationUpdatedAt || a.lastSeenAt || '';
+    const actB = b.conversationUpdatedAt || b.lastSeenAt || '';
+    return parseTimestampMs(actB) - parseTimestampMs(actA);
   });
   return enriched;
 }

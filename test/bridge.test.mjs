@@ -1074,3 +1074,69 @@ test('build-skill-pack produces self-contained universal Agensi skill bundle', a
     env.cleanup();
   }
 });
+
+test('send refreshes ListConversations even when peer exists and routes to newest RFC3339Nano window', async () => {
+  const env = makeTempEnv();
+  const cicdRepo = path.join(env.dir, 'punkCICD');
+  const mallRepo = path.join(env.dir, 'mall');
+  fs.mkdirSync(cicdRepo, { recursive: true });
+  fs.mkdirSync(mallRepo, { recursive: true });
+
+  // Pre-seed punkCICD with an older cached conversation (whole-second Z timestamp).
+  registerPeer({
+    peerId: 'punkCICD',
+    agentType: 'agy',
+    repoPath: cicdRepo,
+    conversationId: 'conv-cicd-old',
+    conversationUpdatedAt: '2026-12-03T09:20:53Z',
+  });
+
+  // Mock LS now also has a newer conversation in the same repo with 9-digit nanoseconds (.850122100Z > .000Z).
+  const mock = await startMockAntigravityEnv(env.dir, {
+    conversations: [
+      {
+        id: 'conv-cicd-old',
+        metadata: { parentConversationId: '' },
+        annotations: { title: 'Old CICD Window' },
+        state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-03T09:20:53Z' },
+      },
+      {
+        id: 'conv-cicd-new',
+        metadata: { parentConversationId: '' },
+        annotations: { title: 'Newly Opened CICD Window' },
+        state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-03T09:20:53.850122100Z' },
+      },
+    ],
+    workspaceByConv: {
+      'conv-cicd-old': cicdRepo,
+      'conv-cicd-new': cicdRepo,
+    },
+  });
+
+  try {
+    const sendRes = await runNodeScript(
+      CLI_PATH,
+      ['send', '--to', 'punkCICD', '--title', 'Deploy latest main', '--body', 'Trigger rollout'],
+      {
+        cwd: mallRepo,
+        env: {
+          AGY_BRIDGE_DIR: env.dir,
+          ANTIGRAVITY_LS_ADDRESS: mock.lsAddress,
+          ANTIGRAVITY_CSRF_TOKEN: mock.csrfToken,
+          AGY_BRIDGE_AGENTAPI_EXE: mock.mockAgyPath,
+        },
+      }
+    );
+    assert.equal(sendRes.code, 0, sendRes.stderr);
+    const sendData = JSON.parse(sendRes.stdout);
+    assert.equal(sendData.pushed, true);
+    assert.equal(sendData.targetConversationId, 'conv-cicd-new');
+
+    const pushes = mock.readSentPushes();
+    assert.equal(pushes.length, 1);
+    assert.equal(pushes[0].recipient, 'conv-cicd-new');
+  } finally {
+    await mock.close();
+    env.cleanup();
+  }
+});

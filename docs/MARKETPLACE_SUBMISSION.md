@@ -16,7 +16,7 @@ agy plugin validate --strict .
 ```
 
 Verified manifest requirements:
-- [x] `plugin.json` includes `$schema`, `name` (`agy-bridge`), `displayName` (`AGY Bridge`), `version` (`0.3.0`), `description`, `logo` (`assets/logo.svg`), `suggestedPrompts`, `author`, `homepage`, `repository`, and `license`.
+- [x] `plugin.json` includes `$schema`, `name` (`agy-bridge`), `displayName` (`AGY Bridge`), `version` (`0.3.1`), `description`, `logo` (`assets/logo.svg`), `suggestedPrompts`, `author`, `homepage`, `repository`, and `license`.
 - [x] `assets/logo.svg` is a bundled 1:1 square SVG (`128x128` viewBox).
 - [x] `mcp_config.json` uses `${PLUGIN_ROOT}/src/mcp-server.mjs` (zero hardcoded local paths).
 - [x] `hooks.json` uses relative path `node src/hook.mjs` and flat arrays for `SessionStart` and `PreInvocation`.
@@ -29,7 +29,7 @@ Verified manifest requirements:
 
 - **Plugin Name (`name`)**: `agy-bridge`
 - **Display Name**: `AGY Bridge`
-- **Version**: `0.3.0`
+- **Version**: `0.3.1`
 - **Repository URL**: `https://github.com/kingGang/agy-bridge`
 - **Homepage / Docs URL**: `https://github.com/kingGang/agy-bridge#readme`
 - **License**: `MIT`

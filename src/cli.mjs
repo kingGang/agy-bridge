@@ -166,8 +166,10 @@ async function runSend(flags) {
   if (!flags.to || typeof flags.to !== 'string') {
     throw new Error('send requires --to <peer|repo|conversationId>');
   }
-  if (!resolvePeer(flags.to) && hasAgentApiEnv()) {
-    await discoverAndSyncPeers();
+  let synced = false;
+  if (!flags['no-push'] && hasAgentApiEnv()) {
+    await discoverAndSyncPeers({ pageSize: 15, maxMetadataLookups: 5 });
+    synced = true;
   }
 
   const sent = sendMessage({
@@ -192,6 +194,7 @@ async function runSend(flags) {
   const pushResult = await deliverMessageByAdapter(sent.message, {
     targetPeer: sent.targetPeer,
     wakeClaude: Boolean(flags['wake-claude']),
+    alreadySynced: synced,
   });
 
   printJson({

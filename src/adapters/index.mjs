@@ -12,7 +12,7 @@ import { pushToClaudeSession } from './claude-code.mjs';
  */
 export async function deliverMessageByAdapter(
   message,
-  { explicitConversationId, targetPeer, wakeClaude = false } = {}
+  { explicitConversationId, targetPeer, wakeClaude = false, alreadySynced = false } = {}
 ) {
   const resolvedPeer = targetPeer || resolvePeer(message.toResolvedPeerId || message.to);
   const agentType = resolvedPeer?.agentType || null;
@@ -68,6 +68,7 @@ export async function deliverMessageByAdapter(
   const agyResult = await tryNativePushForMessage(message, {
     explicitConversationId,
     targetPeer: resolvedPeer,
+    alreadySynced,
   });
   return {
     ...agyResult,

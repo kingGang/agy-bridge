@@ -18,7 +18,7 @@ import { collectRepoChanges } from './diff.mjs';
 
 const SERVER_INFO = {
   name: 'agy-bridge',
-  version: '0.3.0',
+  version: '0.3.1',
 };
 
 const TOOLS = [
@@ -257,8 +257,10 @@ async function handleToolCall(name, args = {}) {
       };
     }
     case 'bridge_send': {
-      if (!resolvePeer(args.to) && hasAgentApiEnv()) {
-        await discoverAndSyncPeers();
+      let synced = false;
+      if (hasAgentApiEnv()) {
+        await discoverAndSyncPeers({ pageSize: 15, maxMetadataLookups: 5 });
+        synced = true;
       }
       const sent = sendMessage({
         from: args.from,
@@ -272,6 +274,7 @@ async function handleToolCall(name, args = {}) {
       const pushResult = await deliverMessageByAdapter(sent.message, {
         targetPeer: sent.targetPeer,
         wakeClaude: Boolean(args.wakeClaude),
+        alreadySynced: synced,
       });
       return {
         ...sent,

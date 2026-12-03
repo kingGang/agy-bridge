@@ -24,6 +24,7 @@ async function main() {
   const peer = registerPeer({
     repoPath: repoPath || undefined,
     conversationId,
+    agentType: 'agy',
   });
 
   const { messages } = getInbox({

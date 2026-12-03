@@ -357,6 +357,7 @@ test('MCP stdio protocol end-to-end handles initialize, tools/list, and all 6 to
       'bridge_inbox',
       'bridge_reply',
       'bridge_status',
+      'bridge_collect_changes',
     ]);
 
     const beRepo = path.join(env.dir, 'mcp-be');
@@ -793,5 +794,283 @@ test('MCP server returns pushCommand when LS env is absent and auto-pushes when 
   } finally {
     await mock.close();
     env2.cleanup();
+  }
+});
+
+import { execFileSync } from 'node:child_process';
+import { collectRepoChanges } from '../src/diff.mjs';
+import { createDashboardServer } from '../src/ui.mjs';
+import { deliverMessageByAdapter } from '../src/adapters/index.mjs';
+
+const CLAUDE_HOOK_PATH = path.join(PROJECT_ROOT, 'src', 'claude-hook.mjs');
+const BUILD_SKILL_PATH = path.join(PROJECT_ROOT, 'scripts', 'build-skill-pack.mjs');
+
+test('claude-hook registers claude-code peer, injects additionalContext once, and avoids duplicates', async () => {
+  const env = makeTempEnv();
+  try {
+    const repoDir = path.join(env.dir, 'claude-fe');
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const r1 = await runNodeScript(
+      CLAUDE_HOOK_PATH,
+      [],
+      {
+        stdinJson: {
+          hook_event_name: 'SessionStart',
+          session_id: 'claude-sess-001',
+          cwd: repoDir,
+        },
+        env: { AGY_BRIDGE_DIR: env.dir },
+      }
+    );
+    assert.equal(r1.code, 0);
+    assert.deepEqual(JSON.parse(r1.stdout), {});
+
+    const peer = resolvePeer('claude-fe');
+    assert.ok(peer);
+    assert.equal(peer.agentType, 'claude-code');
+    assert.equal(peer.sessionId, 'claude-sess-001');
+
+    sendMessage({
+      from: 'backend-agy',
+      to: 'claude-fe',
+      title: 'GraphQL schema updated',
+      body: 'Added order.trackingNo',
+    });
+
+    const r2 = await runNodeScript(
+      CLAUDE_HOOK_PATH,
+      [],
+      {
+        stdinJson: {
+          hook_event_name: 'UserPromptSubmit',
+          session_id: 'claude-sess-001',
+          cwd: repoDir,
+        },
+        env: { AGY_BRIDGE_DIR: env.dir },
+      }
+    );
+    assert.equal(r2.code, 0);
+    const out2 = JSON.parse(r2.stdout);
+    assert.equal(out2.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+    assert.ok(out2.hookSpecificOutput.additionalContext.includes('GraphQL schema updated'));
+    assert.ok(out2.hookSpecificOutput.additionalContext.includes('Added order.trackingNo'));
+
+    const r3 = await runNodeScript(
+      CLAUDE_HOOK_PATH,
+      [],
+      {
+        stdinJson: {
+          hook_event_name: 'UserPromptSubmit',
+          session_id: 'claude-sess-001',
+          cwd: repoDir,
+        },
+        env: { AGY_BRIDGE_DIR: env.dir },
+      }
+    );
+    assert.equal(r3.code, 0);
+    assert.deepEqual(JSON.parse(r3.stdout), {});
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('cross-agent routing supports claude-code hook/resume push and cursor mcp_inbox', async () => {
+  const env = makeTempEnv();
+  try {
+    const ccRepo = path.join(env.dir, 'cc-app');
+    const cursorRepo = path.join(env.dir, 'cursor-app');
+    fs.mkdirSync(ccRepo, { recursive: true });
+    fs.mkdirSync(cursorRepo, { recursive: true });
+
+    registerPeer({
+      peerId: 'cc-app',
+      role: 'frontend',
+      agentType: 'claude-code',
+      repoPath: ccRepo,
+      sessionId: 'cc-session-99',
+    });
+    registerPeer({
+      peerId: 'cursor-app',
+      role: 'mobile',
+      agentType: 'cursor',
+      repoPath: cursorRepo,
+    });
+
+    // Cursor target -> mcp_inbox
+    const sentCursor = sendMessage({
+      from: 'backend',
+      to: 'cursor-app',
+      title: 'Mobile API',
+      body: 'Use /v2/feed',
+    });
+    const delivCursor = await deliverMessageByAdapter(sentCursor.message, {
+      targetPeer: sentCursor.targetPeer,
+    });
+    assert.equal(delivCursor.pushed, false);
+    assert.equal(delivCursor.deliveryMode, 'mcp_inbox');
+    assert.equal(delivCursor.targetAgentType, 'cursor');
+
+    // Claude Code without wakeClaude -> claude_hook_inbox
+    const sentCc1 = sendMessage({
+      from: 'backend',
+      to: 'cc-app',
+      title: 'Hook queued',
+      body: 'Wait for next turn',
+    });
+    const delivCc1 = await deliverMessageByAdapter(sentCc1.message, {
+      targetPeer: sentCc1.targetPeer,
+      wakeClaude: false,
+    });
+    assert.equal(delivCc1.pushed, false);
+    assert.equal(delivCc1.deliveryMode, 'claude_hook_inbox');
+    assert.ok(delivCc1.wakeCommand.includes('--wake-claude'));
+
+    // Claude Code with wakeClaude + mock claude executable -> claude_resume_push
+    const claudeLog = path.join(env.dir, 'claude-calls.ndjson');
+    const mockClaude = path.join(env.dir, 'mock-claude.mjs');
+    fs.writeFileSync(
+      mockClaude,
+      `import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(claudeLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write('claude resumed');
+`,
+      'utf8'
+    );
+    const prevClaudeExe = process.env.AGY_BRIDGE_CLAUDE_EXE;
+    process.env.AGY_BRIDGE_CLAUDE_EXE = mockClaude;
+    try {
+      const delivCc2 = await deliverMessageByAdapter(sentCc1.message, {
+        targetPeer: sentCc1.targetPeer,
+        wakeClaude: true,
+      });
+      assert.equal(delivCc2.pushed, true);
+      assert.equal(delivCc2.deliveryMode, 'claude_resume_push');
+      assert.equal(delivCc2.message.status, 'pushed');
+
+      const logged = fs.readFileSync(claudeLog, 'utf8').trim();
+      assert.ok(logged.includes('cc-session-99'));
+    } finally {
+      if (prevClaudeExe === undefined) delete process.env.AGY_BRIDGE_CLAUDE_EXE;
+      else process.env.AGY_BRIDGE_CLAUDE_EXE = prevClaudeExe;
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('collectRepoChanges detects and classifies git working-tree API and UI diffs', () => {
+  const env = makeTempEnv();
+  try {
+    const repo = path.join(env.dir, 'sample-git-repo');
+    fs.mkdirSync(path.join(repo, 'src', 'handlers'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'web'), { recursive: true });
+    execFileSync('git', ['init'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'README.md'), 'init\n');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+
+    fs.writeFileSync(path.join(repo, 'api.proto'), 'syntax = "proto3";\n');
+    fs.writeFileSync(path.join(repo, 'src', 'handlers', 'order.go'), 'package handlers\n');
+    fs.writeFileSync(path.join(repo, 'web', 'OrderPage.tsx'), 'export const P = () => null;\n');
+
+    const diff = collectRepoChanges({ repoPath: repo });
+    assert.equal(diff.isGitRepo, true);
+    assert.equal(diff.files.length, 3);
+    const byFile = Object.fromEntries(diff.files.map((f) => [f.file, f]));
+    assert.equal(byFile['api.proto'].kind, 'api_contract');
+    assert.equal(byFile['src/handlers/order.go'].kind, 'backend_route');
+    assert.equal(byFile['web/OrderPage.tsx'].kind, 'frontend_ui');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('local web dashboard serves HTML, state, send, and reply APIs on loopback', async () => {
+  const env = makeTempEnv();
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const prevConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+  delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+
+  const server = createDashboardServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    registerPeer({ peerId: 'be-svc', role: 'backend', agentType: 'agy' });
+    registerPeer({ peerId: 'fe-ui', role: 'frontend', agentType: 'cursor' });
+
+    const htmlRes = await fetch(`${baseUrl}/`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes('AGY Bridge Dashboard'));
+
+    const stateRes = await fetch(`${baseUrl}/api/state`);
+    assert.equal(stateRes.status, 200);
+    const state = await stateRes.json();
+    assert.equal(state.peers.length, 2);
+
+    const sendRes = await fetch(`${baseUrl}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from: 'be-svc',
+        to: 'fe-ui',
+        title: 'Dashboard test',
+        body: 'Check /api/v1/ping',
+      }),
+    });
+    assert.equal(sendRes.status, 200);
+    const sentData = await sendRes.json();
+    assert.equal(sentData.deliveryMode, 'mcp_inbox');
+
+    const replyRes = await fetch(`${baseUrl}/api/reply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messageId: sentData.message.id,
+        reply: 'Done from UI test',
+      }),
+    });
+    assert.equal(replyRes.status, 200);
+    const replyData = await replyRes.json();
+    assert.equal(replyData.original.status, 'done');
+  } finally {
+    if (prevLs !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    if (prevCsrf !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    if (prevConv !== undefined) process.env.ANTIGRAVITY_CONVERSATION_ID = prevConv;
+    await new Promise((resolve) => server.close(resolve));
+    env.cleanup();
+  }
+});
+
+test('build-skill-pack produces self-contained universal Agensi skill bundle', async () => {
+  const res = await runNodeScript(BUILD_SKILL_PATH, [], {});
+  assert.equal(res.code, 0, res.stderr);
+
+  const packDir = path.join(PROJECT_ROOT, 'dist', 'agensi-skill', 'cross-agent-bridge');
+  assert.ok(fs.existsSync(path.join(packDir, 'SKILL.md')));
+  assert.ok(fs.existsSync(path.join(packDir, 'README.md')));
+  assert.ok(fs.existsSync(path.join(packDir, 'scripts', 'setup-agent.mjs')));
+  assert.ok(fs.existsSync(path.join(packDir, 'scripts', 'src', 'cli.mjs')));
+
+  const env = makeTempEnv();
+  try {
+    const cliCheck = await runNodeScript(
+      path.join(packDir, 'scripts', 'src', 'cli.mjs'),
+      ['peers'],
+      { env: { AGY_BRIDGE_DIR: env.dir } }
+    );
+    assert.equal(cliCheck.code, 0, cliCheck.stderr);
+    const parsed = JSON.parse(cliCheck.stdout);
+    assert.ok(Array.isArray(parsed.peers));
+  } finally {
+    env.cleanup();
   }
 });

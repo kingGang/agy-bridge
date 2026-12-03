@@ -1,9 +1,9 @@
 {
   "name": "agy-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "private": true,
-  "description": "Zero-setup cross-repository communication bridge for Google Antigravity (AGY) sessions.",
+  "description": "Zero-setup cross-repository communication bridge across Antigravity (AGY), Claude Code, Cursor, Codex, and MCP agents.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -12,6 +12,9 @@
   "keywords": [
     "antigravity",
     "agy",
+    "claude-code",
+    "cursor",
+    "codex",
     "mcp",
     "bridge",
     "cross-repo",
@@ -21,6 +24,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test test/bridge.test.mjs"
+    "test": "node --test test/bridge.test.mjs",
+    "build:skill": "node scripts/build-skill-pack.mjs"
   }
 }

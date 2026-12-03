@@ -185,6 +185,7 @@ export async function discoverAndSyncPeers({ pageSize = 25, maxMetadataLookups =
     registerPeer({
       repoPath: workspacePath,
       conversationId: convId,
+      agentType: 'agy',
       summary: title,
       runState,
       conversationUpdatedAt: updatedAt,

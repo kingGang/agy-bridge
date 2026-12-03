@@ -12,12 +12,13 @@ import {
 import {
   hasAgentApiEnv,
   discoverAndSyncPeers,
-  tryNativePushForMessage,
 } from './agentapi.mjs';
+import { deliverMessageByAdapter } from './adapters/index.mjs';
+import { collectRepoChanges } from './diff.mjs';
 
 const SERVER_INFO = {
   name: 'agy-bridge',
-  version: '0.2.0',
+  version: '0.3.0',
 };
 
 const TOOLS = [
@@ -48,6 +49,10 @@ const TOOLS = [
         summary: {
           type: 'string',
           description: 'Short description of what this repository owns.',
+        },
+        agentType: {
+          type: 'string',
+          description: 'Optional agent runtime type: agy, claude-code, cursor, codex, copilot, mcp.',
         },
       },
       required: ['peerId', 'role', 'repoPath'],
@@ -99,6 +104,10 @@ const TOOLS = [
           items: {
             type: 'object',
           },
+        },
+        wakeClaude: {
+          type: 'boolean',
+          description: 'If true and target is Claude Code, actively resume its session via claude CLI.',
         },
       },
       required: ['to', 'title', 'body'],
@@ -157,6 +166,10 @@ const TOOLS = [
           type: 'string',
           description: 'Optional replying peerId.',
         },
+        wakeClaude: {
+          type: 'boolean',
+          description: 'If true and recipient is Claude Code, actively resume its session.',
+        },
       },
       required: ['messageId', 'reply'],
     },
@@ -183,6 +196,24 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'bridge_collect_changes',
+    description:
+      'Collect git working-tree or recent commit diffs from a repository and classify changed files (api_contract, backend_route, schema_model, frontend_ui) for bridge_send.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: {
+          type: 'string',
+          description: 'Repository root path (defaults to current working directory).',
+        },
+        baseRef: {
+          type: 'string',
+          description: 'Optional git base ref/range (e.g. main..HEAD). Defaults to working tree or HEAD~1..HEAD.',
+        },
+      },
+    },
+  },
 ];
 
 function writeResponse(payload) {
@@ -203,6 +234,7 @@ async function handleToolCall(name, args = {}) {
       return registerPeer({
         peerId: args.peerId,
         role: args.role,
+        agentType: args.agentType || (process.env.ANTIGRAVITY_CONVERSATION_ID ? 'agy' : 'mcp'),
         repoPath: args.repoPath,
         aliases: args.aliases,
         summary: args.summary,
@@ -237,8 +269,9 @@ async function handleToolCall(name, args = {}) {
         priority: args.priority,
         changes: args.changes,
       });
-      const pushResult = await tryNativePushForMessage(sent.message, {
+      const pushResult = await deliverMessageByAdapter(sent.message, {
         targetPeer: sent.targetPeer,
+        wakeClaude: Boolean(args.wakeClaude),
       });
       return {
         ...sent,
@@ -267,8 +300,10 @@ async function handleToolCall(name, args = {}) {
           deliveryMode: 'none',
         };
       }
-      const pushResult = await tryNativePushForMessage(rep.replyMessage, {
-        explicitConversationId: rep.original.from?.conversationId || undefined,
+      const pushResult = await deliverMessageByAdapter(rep.replyMessage, {
+        explicitConversationId:
+          rep.original.from?.sessionId || rep.original.from?.conversationId || undefined,
+        wakeClaude: Boolean(args.wakeClaude),
       });
       return {
         ...rep,
@@ -281,6 +316,11 @@ async function handleToolCall(name, args = {}) {
         messageId: args.messageId,
         threadId: args.threadId,
         limit: args.limit ?? 20,
+      });
+    case 'bridge_collect_changes':
+      return collectRepoChanges({
+        repoPath: args.repoPath || process.cwd(),
+        baseRef: args.baseRef || null,
       });
     default:
       throw new Error(`Unknown tool: ${name}`);

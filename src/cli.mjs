@@ -16,8 +16,10 @@ import {
 import {
   hasAgentApiEnv,
   discoverAndSyncPeers,
-  tryNativePushForMessage,
 } from './agentapi.mjs';
+import { deliverMessageByAdapter } from './adapters/index.mjs';
+import { collectRepoChanges } from './diff.mjs';
+import { startDashboard } from './ui.mjs';
 
 function parseArgs(argv) {
   const positionals = [];
@@ -187,8 +189,9 @@ async function runSend(flags) {
     return;
   }
 
-  const pushResult = await tryNativePushForMessage(sent.message, {
+  const pushResult = await deliverMessageByAdapter(sent.message, {
     targetPeer: sent.targetPeer,
+    wakeClaude: Boolean(flags['wake-claude']),
   });
 
   printJson({
@@ -209,8 +212,9 @@ async function runPush(flags) {
   }
   const explicitConv =
     typeof flags['to-conversation'] === 'string' ? flags['to-conversation'] : undefined;
-  const pushResult = await tryNativePushForMessage(msg, {
+  const pushResult = await deliverMessageByAdapter(msg, {
     explicitConversationId: explicitConv,
+    wakeClaude: Boolean(flags['wake-claude']),
   });
   printJson(pushResult);
 }
@@ -232,8 +236,10 @@ async function runReply(flags) {
     return;
   }
 
-  const pushResult = await tryNativePushForMessage(rep.replyMessage, {
-    explicitConversationId: rep.original.from?.conversationId || undefined,
+  const pushResult = await deliverMessageByAdapter(rep.replyMessage, {
+    explicitConversationId:
+      rep.original.from?.sessionId || rep.original.from?.conversationId || undefined,
+    wakeClaude: Boolean(flags['wake-claude']),
   });
 
   printJson({
@@ -242,6 +248,7 @@ async function runReply(flags) {
     pushed: pushResult.pushed,
     deliveryMode: pushResult.deliveryMode,
     targetConversationId: pushResult.targetConversationId,
+    targetAgentType: pushResult.targetAgentType,
     pushError: pushResult.error,
   });
 }
@@ -292,6 +299,27 @@ async function main() {
     case 'clear':
       printJson(clearMessages({ all: Boolean(flags.all) }));
       break;
+    case 'diff':
+      printJson(
+        collectRepoChanges({
+          repoPath: typeof flags.repo === 'string' ? flags.repo : process.cwd(),
+          baseRef: typeof flags.base === 'string' ? flags.base : null,
+        })
+      );
+      break;
+    case 'ui': {
+      const port = flags.port !== undefined ? Number(flags.port) : 3789;
+      const { server, url } = await startDashboard({ port });
+      process.stdout.write(`AGY Bridge Dashboard listening on ${url}\n`);
+      await new Promise((resolve) => {
+        const shutdown = () => {
+          server.close(() => resolve());
+        };
+        process.on('SIGINT', shutdown);
+        process.on('SIGTERM', shutdown);
+      });
+      break;
+    }
     default:
       process.stderr.write(
         [
@@ -299,11 +327,13 @@ async function main() {
           'Commands:',
           '  discover [--limit <n>]',
           '  peers',
-          '  send     --to <peer|repo|convId> --title <t> --body <b> [--from <id>] [--kind <k>] [--priority <p>] [--no-push]',
-          '  push     --id <msgId> [--to-conversation <convId>]',
-          '  reply    --id <msgId> --body <b> [--status done|rejected] [--from <id>] [--no-push]',
+          '  send     --to <peer|repo|convId> --title <t> --body <b> [--from <id>] [--kind <k>] [--priority <p>] [--no-push] [--wake-claude]',
+          '  push     --id <msgId> [--to-conversation <convId>] [--wake-claude]',
+          '  reply    --id <msgId> --body <b> [--status done|rejected] [--from <id>] [--no-push] [--wake-claude]',
           '  inbox    --peer <id> [--status pending|delivered|pushed|all] [--mark-delivered]',
           '  status   [--id <msgId>] [--thread <threadId>] [--limit <n>]',
+          '  diff     [--repo <path>] [--base <ref>]',
+          '  ui       [--port <3789>]',
           '  clear    [--all]',
           '  wait     --peer <id> [--timeout <sec>] [--repo <path>] [--role <role>]',
         ].join('\n') + '\n'

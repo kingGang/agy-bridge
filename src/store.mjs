@@ -251,10 +251,11 @@ export function resolvePeer(identifier, peers = null) {
   );
   if (byId.length) return pickBestCandidate(byId);
 
-  // 2. Exact conversationId or knownConversations
+  // 2. Exact conversationId, sessionId, or knownConversations
   const byConv = list.filter(
     (p) =>
       (p.conversationId && String(p.conversationId).toLowerCase() === qLower) ||
+      (p.sessionId && String(p.sessionId).toLowerCase() === qLower) ||
       (Array.isArray(p.knownConversations) &&
         p.knownConversations.some((c) => c?.conversationId && String(c.conversationId).toLowerCase() === qLower))
   );
@@ -292,9 +293,11 @@ export function resolvePeer(identifier, peers = null) {
 export function registerPeer({
   peerId,
   role,
+  agentType,
   repoPath,
   repoName,
   conversationId,
+  sessionId,
   aliases,
   summary,
   watching,
@@ -306,6 +309,7 @@ export function registerPeer({
   const allPeers = readAllPeersRaw();
   const cleanRepoPath = repoPath ? path.resolve(String(repoPath)) : undefined;
   const repoCfg = loadRepoConfig(cleanRepoPath);
+  const effectiveConvOrSession = conversationId || sessionId || undefined;
 
   let existing = null;
   if (peerId) {
@@ -316,13 +320,14 @@ export function registerPeer({
     const samePathPeers = allPeers.filter((p) => p.repoPath && normalizePathKey(p.repoPath) === targetPathKey);
     existing = pickBestCandidate(samePathPeers);
   }
-  if (!existing && conversationId) {
+  if (!existing && effectiveConvOrSession) {
     existing =
       allPeers.find(
         (p) =>
-          p.conversationId === conversationId ||
+          p.conversationId === effectiveConvOrSession ||
+          p.sessionId === effectiveConvOrSession ||
           (Array.isArray(p.knownConversations) &&
-            p.knownConversations.some((c) => c?.conversationId === conversationId))
+            p.knownConversations.some((c) => c?.conversationId === effectiveConvOrSession))
       ) || null;
   }
 
@@ -333,7 +338,7 @@ export function registerPeer({
     existing?.peerId ||
     repoCfg.peerId ||
     derivedRepoName ||
-    (conversationId ? `conv_${String(conversationId).slice(0, 8)}` : 'default');
+    (effectiveConvOrSession ? `conv_${String(effectiveConvOrSession).slice(0, 8)}` : 'default');
 
   const safeId = slugify(resolvedPeerId);
   const peerFilePath = path.join(peersDir, `${safeId}.json`);
@@ -355,13 +360,17 @@ export function registerPeer({
   }
 
   const mergedRole = role ?? fileExisting?.role ?? repoCfg.role ?? null;
+  const mergedAgentType = agentType ?? fileExisting?.agentType ?? 'unknown';
   const mergedRepoPath = cleanRepoPath ?? fileExisting?.repoPath ?? null;
   const mergedRepoName = derivedRepoName ?? fileExisting?.repoName ?? null;
   const mergedConversationId = shouldUpdateConv
     ? conversationId ?? fileExisting?.conversationId ?? null
     : fileExisting?.conversationId ?? conversationId ?? null;
+  const mergedSessionId = shouldUpdateConv
+    ? sessionId ?? conversationId ?? fileExisting?.sessionId ?? fileExisting?.conversationId ?? null
+    : fileExisting?.sessionId ?? sessionId ?? null;
   const mergedConversationUpdatedAt = shouldUpdateConv
-    ? incomingUpdatedAt || (conversationId ? now : existingUpdatedAt)
+    ? incomingUpdatedAt || (effectiveConvOrSession ? now : existingUpdatedAt)
     : existingUpdatedAt;
   const mergedSummary = shouldUpdateConv
     ? summary ?? fileExisting?.summary ?? repoCfg.summary ?? null
@@ -373,9 +382,9 @@ export function registerPeer({
 
   const mergedKnownConversations = mergeKnownConversations(
     fileExisting?.knownConversations,
-    conversationId
+    effectiveConvOrSession
       ? {
-          conversationId,
+          conversationId: effectiveConvOrSession,
           title: summary ?? null,
           runState: runState ?? null,
           updatedAt: incomingUpdatedAt || now,
@@ -402,9 +411,11 @@ export function registerPeer({
     peerId: resolvedPeerId,
     safeId,
     role: mergedRole,
+    agentType: mergedAgentType,
     repoPath: mergedRepoPath,
     repoName: mergedRepoName,
     conversationId: mergedConversationId,
+    sessionId: mergedSessionId,
     conversationUpdatedAt: mergedConversationUpdatedAt,
     runState: mergedRunState,
     knownConversations: mergedKnownConversations,
@@ -421,8 +432,10 @@ export function registerPeer({
     type: 'peer_register',
     peerId: peerObj.peerId,
     role: peerObj.role,
+    agentType: peerObj.agentType,
     repoPath: peerObj.repoPath,
     conversationId: peerObj.conversationId,
+    sessionId: peerObj.sessionId,
     watching: peerObj.watching,
   });
 
@@ -475,6 +488,7 @@ export function messageMatchesPeer(msg, peerOrIdentifier, allPeers = null) {
     addKey(peerObj.peerId);
     addKey(peerObj.safeId);
     addKey(peerObj.conversationId);
+    addKey(peerObj.sessionId);
     addKey(peerObj.repoName);
     addKey(peerObj.role);
     if (Array.isArray(peerObj.knownConversations)) {
@@ -533,9 +547,11 @@ function resolveSenderInfo(from) {
     return {
       peerId: from.peerId || matched?.peerId || 'unknown',
       role: from.role ?? matched?.role ?? null,
+      agentType: from.agentType ?? matched?.agentType ?? null,
       repoPath: from.repoPath ?? matched?.repoPath ?? null,
       conversationId:
         from.conversationId ?? matched?.conversationId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? null,
+      sessionId: from.sessionId ?? matched?.sessionId ?? null,
     };
   }
   if (typeof from === 'string' && from.trim()) {
@@ -544,15 +560,19 @@ function resolveSenderInfo(from) {
       return {
         peerId: matched.peerId,
         role: matched.role ?? null,
+        agentType: matched.agentType ?? null,
         repoPath: matched.repoPath ?? null,
         conversationId: matched.conversationId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? null,
+        sessionId: matched.sessionId ?? null,
       };
     }
     return {
       peerId: from.trim(),
       role: null,
+      agentType: null,
       repoPath: null,
       conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID ?? null,
+      sessionId: null,
     };
   }
 
@@ -563,8 +583,10 @@ function resolveSenderInfo(from) {
       return {
         peerId: byConv.peerId,
         role: byConv.role ?? null,
+        agentType: byConv.agentType ?? null,
         repoPath: byConv.repoPath ?? null,
         conversationId: envConv,
+        sessionId: byConv.sessionId ?? envConv,
       };
     }
   }
@@ -574,16 +596,20 @@ function resolveSenderInfo(from) {
     return {
       peerId: byCwd.peerId,
       role: byCwd.role ?? null,
+      agentType: byCwd.agentType ?? null,
       repoPath: byCwd.repoPath ?? null,
       conversationId: envConv ?? byCwd.conversationId ?? null,
+      sessionId: byCwd.sessionId ?? null,
     };
   }
 
   return {
     peerId: envConv ? `conv_${envConv.slice(0, 8)}` : 'unknown',
     role: null,
+    agentType: null,
     repoPath: null,
     conversationId: envConv ?? null,
+    sessionId: null,
   };
 }
 

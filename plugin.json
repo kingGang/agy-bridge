@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-bridge",
+  "displayName": "AGY Bridge",
+  "version": "0.2.0",
+  "description": "Zero-setup cross-repository communication bridge for Google Antigravity (AGY) sessions with native agentapi wakeup and offline inbox.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "kingGang",
+    "url": "https://github.com/kingGang"
+  },
+  "homepage": "https://github.com/kingGang/agy-bridge",
+  "repository": "https://github.com/kingGang/agy-bridge",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "agy",
+    "mcp",
+    "bridge",
+    "cross-repo",
+    "multi-agent",
+    "ipc"
+  ],
+  "suggestedPrompts": [
+    "用 agy-bridge 扫描并列出本机所有可通信的 AGY 仓库会话",
+    "把刚才修改的后端接口和字段变更通过 agy-bridge 通知前端仓库同步修改",
+    "查看当前仓库通过 agy-bridge 收到的最新跨仓协作消息"
+  ]
+}

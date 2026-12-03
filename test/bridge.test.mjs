@@ -1,0 +1,797 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import {
+  registerPeer,
+  listPeers,
+  resolvePeer,
+  sendMessage,
+  getInbox,
+  replyMessage,
+  getMessageStatus,
+} from '../src/store.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+const CLI_PATH = path.join(PROJECT_ROOT, 'src', 'cli.mjs');
+const HOOK_PATH = path.join(PROJECT_ROOT, 'src', 'hook.mjs');
+const MCP_PATH = path.join(PROJECT_ROOT, 'src', 'mcp-server.mjs');
+
+function makeTempEnv() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bridge-test-'));
+  const prev = process.env.AGY_BRIDGE_DIR;
+  process.env.AGY_BRIDGE_DIR = dir;
+  return {
+    dir,
+    cleanup() {
+      if (prev === undefined) {
+        delete process.env.AGY_BRIDGE_DIR;
+      } else {
+        process.env.AGY_BRIDGE_DIR = prev;
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function runNodeScript(scriptPath, args, { stdinJson, env, cwd } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [scriptPath, ...args], {
+      cwd: cwd || PROJECT_ROOT,
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => {
+      stdout += d.toString('utf8');
+    });
+    child.stderr.on('data', (d) => {
+      stderr += d.toString('utf8');
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      resolve({ code, stdout, stderr });
+    });
+    if (stdinJson !== undefined) {
+      child.stdin.write(typeof stdinJson === 'string' ? stdinJson : JSON.stringify(stdinJson));
+    }
+    child.stdin.end();
+  });
+}
+
+test('peer registration, alias/role resolution, and hook refresh preservation', async () => {
+  const env = makeTempEnv();
+  try {
+    const repoDir = path.join(env.dir, 'my-frontend-repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const created = registerPeer({
+      peerId: 'frontend-web',
+      role: 'frontend',
+      repoPath: repoDir,
+      conversationId: 'conv-fe-001',
+      aliases: ['web-ui'],
+      summary: 'React frontend',
+    });
+
+    assert.equal(created.peerId, 'frontend-web');
+    assert.equal(created.role, 'frontend');
+    assert.ok(created.aliases.includes('web-ui'));
+
+    assert.equal(resolvePeer('frontend')?.peerId, 'frontend-web');
+    assert.equal(resolvePeer('web-ui')?.peerId, 'frontend-web');
+    assert.equal(resolvePeer('conv-fe-001')?.peerId, 'frontend-web');
+    assert.equal(resolvePeer(repoDir)?.peerId, 'frontend-web');
+
+    // Simulate hook refresh with only repoPath + conversationId (no peerId/role).
+    const refreshed = registerPeer({
+      repoPath: repoDir,
+      conversationId: 'conv-fe-001',
+    });
+
+    assert.equal(refreshed.peerId, 'frontend-web');
+    assert.equal(refreshed.role, 'frontend');
+    assert.equal(refreshed.summary, 'React frontend');
+    assert.equal(listPeers().length, 1);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('offline queue delivers message after target peer registers later', async () => {
+  const env = makeTempEnv();
+  try {
+    const sent = sendMessage({
+      from: 'backend',
+      to: 'frontend',
+      title: 'Update user DTO',
+      body: 'Added avatarUrl field to GET /api/users/:id',
+      changes: [{ kind: 'api', method: 'GET', path: '/api/users/:id', summary: 'Add avatarUrl' }],
+    });
+
+    assert.equal(sent.targetOnline, false);
+    assert.equal(sent.message.status, 'pending');
+
+    const feRepo = path.join(env.dir, 'fe-app');
+    fs.mkdirSync(feRepo, { recursive: true });
+    registerPeer({
+      peerId: 'fe-app',
+      role: 'frontend',
+      repoPath: feRepo,
+    });
+
+    const inbox = getInbox({ peer: 'fe-app', status: 'pending', markDelivered: true });
+    assert.equal(inbox.messages.length, 1);
+    assert.equal(inbox.messages[0].id, sent.message.id);
+    assert.equal(inbox.messages[0].status, 'delivered');
+
+    const secondRead = getInbox({ peer: 'fe-app', status: 'pending', markDelivered: false });
+    assert.equal(secondRead.messages.length, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('real-time wait wakes up promptly on sendMessage and marks message delivered', async () => {
+  const env = makeTempEnv();
+  try {
+    const feRepo = path.join(env.dir, 'fe-live');
+    fs.mkdirSync(feRepo, { recursive: true });
+    registerPeer({ peerId: 'frontend', role: 'frontend', repoPath: feRepo });
+
+    const startedAt = Date.now();
+    const waitPromise = runNodeScript(
+      CLI_PATH,
+      ['wait', '--peer', 'frontend', '--timeout', '10'],
+      { env: { AGY_BRIDGE_DIR: env.dir } }
+    );
+
+    await new Promise((r) => setTimeout(r, 250));
+    const sent = sendMessage({
+      from: 'backend',
+      to: 'frontend',
+      title: 'Rename field',
+      body: 'Rename userName -> username',
+    });
+
+    const res = await waitPromise;
+    const elapsed = Date.now() - startedAt;
+    assert.equal(res.code, 0, `wait stderr: ${res.stderr}`);
+    assert.ok(elapsed < 3000, `Expected wakeup <3s, took ${elapsed}ms`);
+
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.event, 'messages_received');
+    assert.equal(parsed.count, 1);
+    assert.equal(parsed.messages[0].id, sent.message.id);
+    assert.equal(parsed.messages[0].status, 'delivered');
+
+    const st = getMessageStatus({ messageId: sent.message.id });
+    assert.equal(st.message.status, 'delivered');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('hook contract registers peer, injects pending messages once, and avoids duplicates', async () => {
+  const env = makeTempEnv();
+  try {
+    const feRepo = path.join(env.dir, 'web-client');
+    fs.mkdirSync(feRepo, { recursive: true });
+
+    // SessionStart when inbox is empty -> {}
+    const startRes = await runNodeScript(
+      HOOK_PATH,
+      [],
+      {
+        stdinJson: {
+          hookEventName: 'SessionStart',
+          conversationId: 'conv-web-1',
+          workspacePaths: [feRepo],
+          cwd: feRepo,
+        },
+        env: { AGY_BRIDGE_DIR: env.dir },
+      }
+    );
+    assert.equal(startRes.code, 0);
+    assert.deepEqual(JSON.parse(startRes.stdout), {});
+
+    const peers = listPeers();
+    assert.equal(peers.length, 1);
+    assert.equal(peers[0].peerId, 'web-client');
+
+    // Send a message to web-client
+    sendMessage({
+      from: 'backend-api',
+      to: 'web-client',
+      title: 'Add pagination header',
+      body: 'Response now includes X-Total-Count',
+    });
+
+    // First PreInvocation injects systemMessage
+    const pre1 = await runNodeScript(
+      HOOK_PATH,
+      [],
+      {
+        stdinJson: {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-web-1',
+          workspacePaths: [feRepo],
+          cwd: feRepo,
+        },
+        env: { AGY_BRIDGE_DIR: env.dir },
+      }
+    );
+    assert.equal(pre1.code, 0);
+    const pre1Json = JSON.parse(pre1.stdout);
+    assert.ok(Array.isArray(pre1Json.injectSteps));
+    assert.equal(pre1Json.injectSteps.length, 1);
+    const injected = pre1Json.injectSteps[0].systemMessage.systemMessage;
+    assert.ok(injected.includes('Add pagination header'));
+    assert.ok(injected.includes('Response now includes X-Total-Count'));
+
+    // Second PreInvocation should return {} (no duplicate injection)
+    const pre2 = await runNodeScript(
+      HOOK_PATH,
+      [],
+      {
+        stdinJson: {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-web-1',
+          workspacePaths: [feRepo],
+          cwd: feRepo,
+        },
+        env: { AGY_BRIDGE_DIR: env.dir },
+      }
+    );
+    assert.equal(pre2.code, 0);
+    assert.deepEqual(JSON.parse(pre2.stdout), {});
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('reply round-trip marks original done and delivers reply to sender inbox', async () => {
+  const env = makeTempEnv();
+  try {
+    const beRepo = path.join(env.dir, 'be');
+    const feRepo = path.join(env.dir, 'fe');
+    fs.mkdirSync(beRepo, { recursive: true });
+    fs.mkdirSync(feRepo, { recursive: true });
+
+    registerPeer({ peerId: 'backend', role: 'backend', repoPath: beRepo });
+    registerPeer({ peerId: 'frontend', role: 'frontend', repoPath: feRepo });
+
+    const sent = sendMessage({
+      from: 'backend',
+      to: 'frontend',
+      title: 'Auth endpoint changed',
+      body: 'Use /api/v2/login',
+    });
+
+    const rep = replyMessage({
+      messageId: sent.message.id,
+      status: 'done',
+      reply: 'Updated src/api/auth.ts to /api/v2/login',
+      filesChanged: ['src/api/auth.ts'],
+    });
+
+    assert.equal(rep.original.status, 'done');
+    assert.equal(rep.original.ackNote, 'Updated src/api/auth.ts to /api/v2/login');
+    assert.ok(rep.replyMessage);
+    assert.equal(rep.replyMessage.kind, 'reply');
+    assert.equal(rep.replyMessage.inReplyTo, sent.message.id);
+
+    const beInbox = getInbox({ peer: 'backend', status: 'pending', markDelivered: true });
+    assert.equal(beInbox.messages.length, 1);
+    assert.equal(beInbox.messages[0].id, rep.replyMessage.id);
+    assert.equal(beInbox.messages[0].title, 'Re: Auth endpoint changed');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('MCP stdio protocol end-to-end handles initialize, tools/list, and all 6 tools', async () => {
+  const env = makeTempEnv();
+  const isolatedEnv = { ...process.env, AGY_BRIDGE_DIR: env.dir };
+  delete isolatedEnv.ANTIGRAVITY_LS_ADDRESS;
+  delete isolatedEnv.ANTIGRAVITY_CSRF_TOKEN;
+  const child = spawn(process.execPath, [MCP_PATH], {
+    cwd: PROJECT_ROOT,
+    env: isolatedEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const pendingResponses = new Map();
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined && pendingResponses.has(msg.id)) {
+      const resolve = pendingResponses.get(msg.id);
+      pendingResponses.delete(msg.id);
+      resolve(msg);
+    }
+  });
+
+  let nextId = 1;
+  function rpc(method, params) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`RPC timeout for ${method}`)), 5000);
+      pendingResponses.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+
+  function notify(method, params) {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+  }
+
+  try {
+    const initRes = await rpc('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '1.0.0' },
+    });
+    assert.equal(initRes.result.serverInfo.name, 'agy-bridge');
+    assert.equal(initRes.result.protocolVersion, '2024-11-05');
+
+    notify('notifications/initialized', {});
+
+    const listRes = await rpc('tools/list', {});
+    const toolNames = listRes.result.tools.map((t) => t.name);
+    assert.deepEqual(toolNames, [
+      'bridge_register',
+      'bridge_list_peers',
+      'bridge_send',
+      'bridge_inbox',
+      'bridge_reply',
+      'bridge_status',
+    ]);
+
+    const beRepo = path.join(env.dir, 'mcp-be');
+    const feRepo = path.join(env.dir, 'mcp-fe');
+    fs.mkdirSync(beRepo, { recursive: true });
+    fs.mkdirSync(feRepo, { recursive: true });
+
+    const regBe = await rpc('tools/call', {
+      name: 'bridge_register',
+      arguments: { peerId: 'backend', role: 'backend', repoPath: beRepo },
+    });
+    assert.equal(JSON.parse(regBe.result.content[0].text).peerId, 'backend');
+
+    const regFe = await rpc('tools/call', {
+      name: 'bridge_register',
+      arguments: { peerId: 'frontend', role: 'frontend', repoPath: feRepo },
+    });
+    assert.equal(JSON.parse(regFe.result.content[0].text).peerId, 'frontend');
+
+    const peersRes = await rpc('tools/call', {
+      name: 'bridge_list_peers',
+      arguments: {},
+    });
+    assert.equal(JSON.parse(peersRes.result.content[0].text).peers.length, 2);
+
+    const sendRes = await rpc('tools/call', {
+      name: 'bridge_send',
+      arguments: {
+        from: 'backend',
+        to: 'frontend',
+        title: 'MCP test change',
+        body: 'Added /api/health',
+      },
+    });
+    const sendData = JSON.parse(sendRes.result.content[0].text);
+    assert.equal(sendData.targetOnline, true);
+
+    const inboxRes = await rpc('tools/call', {
+      name: 'bridge_inbox',
+      arguments: { peer: 'frontend', status: 'pending', markDelivered: true },
+    });
+    const inboxData = JSON.parse(inboxRes.result.content[0].text);
+    assert.equal(inboxData.messages.length, 1);
+    const msgId = inboxData.messages[0].id;
+
+    const replyRes = await rpc('tools/call', {
+      name: 'bridge_reply',
+      arguments: {
+        messageId: msgId,
+        reply: 'Integrated /api/health',
+        filesChanged: ['src/health.ts'],
+      },
+    });
+    const replyData = JSON.parse(replyRes.result.content[0].text);
+    assert.equal(replyData.original.status, 'done');
+
+    const statusRes = await rpc('tools/call', {
+      name: 'bridge_status',
+      arguments: { messageId: msgId },
+    });
+    const statusData = JSON.parse(statusRes.result.content[0].text);
+    assert.equal(statusData.message.status, 'done');
+    assert.equal(statusData.thread.length, 2);
+  } finally {
+    rl.close();
+    child.stdin.end();
+    child.kill();
+    env.cleanup();
+  }
+});
+
+import http from 'node:http';
+import { pathToFileURL } from 'node:url';
+import { discoverAndSyncPeers } from '../src/agentapi.mjs';
+
+async function startMockAntigravityEnv(tempDir, { conversations, workspaceByConv }) {
+  const sendLogPath = path.join(tempDir, 'sent-pushes.ndjson');
+  const mockAgyPath = path.join(tempDir, 'mock-agy.mjs');
+  fs.writeFileSync(
+    mockAgyPath,
+    `import fs from 'node:fs';
+const args = process.argv.slice(2);
+const wsMap = ${JSON.stringify(workspaceByConv)};
+const logPath = ${JSON.stringify(sendLogPath)};
+if (args[0] === 'agentapi' && args[1] === 'get-conversation-metadata') {
+  const convId = args[2];
+  const repo = wsMap[convId] || '';
+  const uri = repo ? new URL('file:///' + repo.replace(/\\\\/g, '/')).href : '';
+  process.stdout.write(JSON.stringify({
+    response: {
+      conversationMetadata: {
+        metadata: {
+          projectId: 'default-cli-project',
+          workspaces: uri ? [{ workspaceFolderAbsoluteUri: uri }] : [],
+          workspaceUris: uri ? [uri] : [],
+        },
+      },
+    },
+  }));
+} else if (args[0] === 'agentapi' && args[1] === 'send-message') {
+  let title = '';
+  const rest = [];
+  for (const a of args.slice(2)) {
+    if (a.startsWith('--title=')) title = a.slice(8);
+    else rest.push(a);
+  }
+  fs.appendFileSync(logPath, JSON.stringify({ title, recipient: rest[0], content: rest[1] }) + '\\n');
+  process.stdout.write('ok');
+} else {
+  process.exit(1);
+}
+`,
+    'utf8'
+  );
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/product.v1.ConversationService/ListConversations' && req.method === 'POST') {
+      if (req.headers['x-antigravity-csrf-token'] !== 'test-csrf-token') {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not Found');
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const lsAddress = `127.0.0.1:${addr.port}`;
+
+  return {
+    lsAddress,
+    csrfToken: 'test-csrf-token',
+    mockAgyPath,
+    sendLogPath,
+    readSentPushes() {
+      if (!fs.existsSync(sendLogPath)) return [];
+      return fs
+        .readFileSync(sendLogPath, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    },
+    async close() {
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test('discoverAndSyncPeers syncs cross-repo conversations and keeps newest conversation per repo', async () => {
+  const env = makeTempEnv();
+  const feRepo = path.join(env.dir, 'web-frontend');
+  const beRepo = path.join(env.dir, 'go-backend');
+  fs.mkdirSync(feRepo, { recursive: true });
+  fs.mkdirSync(beRepo, { recursive: true });
+
+  const mock = await startMockAntigravityEnv(env.dir, {
+    conversations: [
+      {
+        id: 'conv-fe-old',
+        metadata: { parentConversationId: '', createTime: '2026-12-01T08:00:00Z' },
+        annotations: { title: 'Old FE task' },
+        state: { summary: 'Old FE', runState: 'RUN_STATE_IDLE', updateTime: '2026-12-01T08:00:00Z' },
+      },
+      {
+        id: 'conv-fe-new',
+        metadata: { parentConversationId: '', createTime: '2026-12-02T10:00:00Z' },
+        annotations: { title: 'Active FE task' },
+        state: { summary: 'Active FE', runState: 'RUN_STATE_IDLE', updateTime: '2026-12-02T10:00:00Z' },
+      },
+      {
+        id: 'conv-be-1',
+        metadata: { parentConversationId: '', createTime: '2026-12-02T09:00:00Z' },
+        annotations: { title: 'Backend API work' },
+        state: { summary: 'BE work', runState: 'RUN_STATE_RUNNING', updateTime: '2026-12-02T09:00:00Z' },
+      },
+      {
+        id: 'conv-subagent-ignored',
+        metadata: { parentConversationId: 'conv-be-1', createTime: '2026-12-02T11:00:00Z' },
+        state: { summary: 'Subagent', runState: 'RUN_STATE_IDLE', updateTime: '2026-12-02T11:00:00Z' },
+      },
+    ],
+    workspaceByConv: {
+      'conv-fe-old': feRepo,
+      'conv-fe-new': feRepo,
+      'conv-be-1': beRepo,
+      'conv-subagent-ignored': beRepo,
+    },
+  });
+
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const prevExe = process.env.AGY_BRIDGE_AGENTAPI_EXE;
+  process.env.ANTIGRAVITY_LS_ADDRESS = mock.lsAddress;
+  process.env.ANTIGRAVITY_CSRF_TOKEN = mock.csrfToken;
+  process.env.AGY_BRIDGE_AGENTAPI_EXE = mock.mockAgyPath;
+
+  try {
+    const res = await discoverAndSyncPeers();
+    assert.equal(res.liveAvailable, true);
+    assert.equal(res.discoveredCount, 3);
+    assert.equal(res.peers.length, 2);
+
+    const fePeer = resolvePeer('web-frontend');
+    assert.ok(fePeer);
+    assert.equal(fePeer.conversationId, 'conv-fe-new');
+    assert.equal(fePeer.summary, 'Active FE task');
+    assert.equal(fePeer.knownConversations.length, 2);
+
+    const bePeer = resolvePeer('go-backend');
+    assert.ok(bePeer);
+    assert.equal(bePeer.conversationId, 'conv-be-1');
+  } finally {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    if (prevExe === undefined) delete process.env.AGY_BRIDGE_AGENTAPI_EXE;
+    else process.env.AGY_BRIDGE_AGENTAPI_EXE = prevExe;
+    await mock.close();
+    env.cleanup();
+  }
+});
+
+test('cli send auto-discovers target repo, pushes via agentapi, and hook avoids duplicate injection', async () => {
+  const env = makeTempEnv();
+  const feRepo = path.join(env.dir, 'mall-web');
+  const beRepo = path.join(env.dir, 'mall-api');
+  fs.mkdirSync(feRepo, { recursive: true });
+  fs.mkdirSync(beRepo, { recursive: true });
+
+  const mock = await startMockAntigravityEnv(env.dir, {
+    conversations: [
+      {
+        id: 'conv-mall-web',
+        metadata: { parentConversationId: '' },
+        annotations: { title: 'Mall Web UI' },
+        state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-03T01:00:00Z' },
+      },
+      {
+        id: 'conv-mall-api',
+        metadata: { parentConversationId: '' },
+        annotations: { title: 'Mall API' },
+        state: { runState: 'RUN_STATE_RUNNING', updateTime: '2026-12-03T01:05:00Z' },
+      },
+    ],
+    workspaceByConv: {
+      'conv-mall-web': feRepo,
+      'conv-mall-api': beRepo,
+    },
+  });
+
+  const childEnv = {
+    AGY_BRIDGE_DIR: env.dir,
+    ANTIGRAVITY_LS_ADDRESS: mock.lsAddress,
+    ANTIGRAVITY_CSRF_TOKEN: mock.csrfToken,
+    AGY_BRIDGE_AGENTAPI_EXE: mock.mockAgyPath,
+    ANTIGRAVITY_CONVERSATION_ID: 'conv-mall-api',
+  };
+
+  try {
+    const sendRes = await runNodeScript(
+      CLI_PATH,
+      ['send', '--to', 'mall-web', '--title', 'Order field added', '--body', 'Add trackingNo'],
+      { env: childEnv, cwd: beRepo }
+    );
+    assert.equal(sendRes.code, 0, sendRes.stderr);
+    const sendData = JSON.parse(sendRes.stdout);
+    assert.equal(sendData.pushed, true);
+    assert.equal(sendData.deliveryMode, 'native_push');
+    assert.equal(sendData.targetConversationId, 'conv-mall-web');
+    assert.equal(sendData.message.status, 'pushed');
+
+    const pushes = mock.readSentPushes();
+    assert.equal(pushes.length, 1);
+    assert.equal(pushes[0].recipient, 'conv-mall-web');
+    assert.ok(pushes[0].title.includes('Order field added'));
+    assert.ok(pushes[0].content.includes(sendData.message.id));
+
+    // Hook running in mall-web should NOT double-inject an already pushed message
+    const hookRes = await runNodeScript(
+      HOOK_PATH,
+      [],
+      {
+        stdinJson: {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-mall-web',
+          workspacePaths: [feRepo],
+          cwd: feRepo,
+        },
+        env: { AGY_BRIDGE_DIR: env.dir },
+      }
+    );
+    assert.equal(hookRes.code, 0);
+    assert.deepEqual(JSON.parse(hookRes.stdout), {});
+
+    // Reply from mall-web auto-pushes back to mall-api (conv-mall-api)
+    const replyRes = await runNodeScript(
+      CLI_PATH,
+      ['reply', '--id', sendData.message.id, '--body', 'Added trackingNo to OrderDetail.tsx'],
+      {
+        env: {
+          ...childEnv,
+          ANTIGRAVITY_CONVERSATION_ID: 'conv-mall-web',
+        },
+        cwd: feRepo,
+      }
+    );
+    assert.equal(replyRes.code, 0, replyRes.stderr);
+    const replyData = JSON.parse(replyRes.stdout);
+    assert.equal(replyData.original.status, 'done');
+    assert.equal(replyData.pushed, true);
+    assert.equal(replyData.targetConversationId, 'conv-mall-api');
+
+    const pushesAfterReply = mock.readSentPushes();
+    assert.equal(pushesAfterReply.length, 2);
+    assert.equal(pushesAfterReply[1].recipient, 'conv-mall-api');
+    assert.ok(pushesAfterReply[1].content.includes('Added trackingNo to OrderDetail.tsx'));
+  } finally {
+    await mock.close();
+    env.cleanup();
+  }
+});
+
+test('MCP server returns pushCommand when LS env is absent and auto-pushes when LS env is present', async () => {
+  async function runMcpSession(envVars, beRepo, feRepo) {
+    const child = spawn(process.execPath, [MCP_PATH], {
+      cwd: PROJECT_ROOT,
+      env: envVars,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const res = pending.get(msg.id);
+        pending.delete(msg.id);
+        res(msg);
+      }
+    });
+    let nextId = 1;
+    const rpc = (method, params) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => reject(new Error(`Timeout: ${method}`)), 5000);
+        pending.set(id, (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+    try {
+      await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {} });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n');
+      const sendRes = await rpc('tools/call', {
+        name: 'bridge_send',
+        arguments: {
+          from: 'backend-repo',
+          to: 'frontend-repo',
+          title: 'Sync API',
+          body: 'Updated /api/items',
+        },
+      });
+      return JSON.parse(sendRes.result.content[0].text);
+    } finally {
+      rl.close();
+      child.stdin.end();
+      child.kill();
+    }
+  }
+
+  // Case 1: LS env absent -> returns pushCommand
+  const env1 = makeTempEnv();
+  try {
+    const be1 = path.join(env1.dir, 'backend-repo');
+    const fe1 = path.join(env1.dir, 'frontend-repo');
+    fs.mkdirSync(be1, { recursive: true });
+    fs.mkdirSync(fe1, { recursive: true });
+    registerPeer({ peerId: 'backend-repo', repoPath: be1, conversationId: 'conv-be-1' });
+    registerPeer({ peerId: 'frontend-repo', repoPath: fe1, conversationId: 'conv-fe-1' });
+
+    const cleanEnv = { ...process.env, AGY_BRIDGE_DIR: env1.dir };
+    delete cleanEnv.ANTIGRAVITY_LS_ADDRESS;
+    delete cleanEnv.ANTIGRAVITY_CSRF_TOKEN;
+
+    const res1 = await runMcpSession(cleanEnv, be1, fe1);
+    assert.equal(res1.pushed, false);
+    assert.equal(res1.deliveryMode, 'needs_cli_push_or_offline');
+    assert.ok(res1.pushCommand.includes(`push --id ${res1.message.id}`));
+  } finally {
+    env1.cleanup();
+  }
+
+  // Case 2: LS env present -> auto-pushes directly
+  const env2 = makeTempEnv();
+  const be2 = path.join(env2.dir, 'backend-repo');
+  const fe2 = path.join(env2.dir, 'frontend-repo');
+  fs.mkdirSync(be2, { recursive: true });
+  fs.mkdirSync(fe2, { recursive: true });
+  const mock = await startMockAntigravityEnv(env2.dir, {
+    conversations: [
+      {
+        id: 'conv-fe-2',
+        metadata: { parentConversationId: '' },
+        state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-03T02:00:00Z' },
+      },
+    ],
+    workspaceByConv: { 'conv-fe-2': fe2 },
+  });
+  try {
+    const res2 = await runMcpSession(
+      {
+        ...process.env,
+        AGY_BRIDGE_DIR: env2.dir,
+        ANTIGRAVITY_LS_ADDRESS: mock.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: mock.csrfToken,
+        AGY_BRIDGE_AGENTAPI_EXE: mock.mockAgyPath,
+      },
+      be2,
+      fe2
+    );
+    assert.equal(res2.pushed, true);
+    assert.equal(res2.deliveryMode, 'native_push');
+    assert.equal(res2.targetConversationId, 'conv-fe-2');
+    assert.equal(mock.readSentPushes().length, 1);
+  } finally {
+    await mock.close();
+    env2.cleanup();
+  }
+});

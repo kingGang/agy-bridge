@@ -1,0 +1,26 @@
+{
+  "name": "agy-bridge",
+  "version": "0.2.0",
+  "type": "module",
+  "private": true,
+  "description": "Zero-setup cross-repository communication bridge for Google Antigravity (AGY) sessions.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kingGang/agy-bridge.git"
+  },
+  "keywords": [
+    "antigravity",
+    "agy",
+    "mcp",
+    "bridge",
+    "cross-repo",
+    "multi-agent"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/bridge.test.mjs"
+  }
+}

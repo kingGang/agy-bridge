@@ -12,6 +12,7 @@ import {
   setPeerWatching,
   clearMessages,
   formatMessagesForPrompt,
+  getLiveWatcherInfo,
 } from './store.mjs';
 import {
   hasAgentApiEnv,
@@ -20,6 +21,7 @@ import {
 import { deliverMessageByAdapter } from './adapters/index.mjs';
 import { collectRepoChanges } from './diff.mjs';
 import { startDashboard } from './ui.mjs';
+import { ensureSelfWatcherRunning, runDaemonLoop } from './self-watcher.mjs';
 
 function parseArgs(argv) {
   const positionals = [];
@@ -259,6 +261,21 @@ async function runReply(flags) {
 async function main() {
   const { command, flags } = parseArgs(process.argv.slice(2));
 
+  // Opportunistically ensure the calling AGY terminal has its own in-memory self-watcher running.
+  if (
+    command !== 'watch-self' &&
+    process.env.ANTIGRAVITY_CONVERSATION_ID &&
+    hasAgentApiEnv() &&
+    !process.env.AGY_BRIDGE_AGENTAPI_EXE
+  ) {
+    const callerPeer = resolvePeer(process.env.ANTIGRAVITY_CONVERSATION_ID) || resolvePeer(process.cwd());
+    ensureSelfWatcherRunning({
+      conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID,
+      peerId: callerPeer?.peerId,
+      repoPath: callerPeer?.repoPath || process.cwd(),
+    });
+  }
+
   switch (command) {
     case 'discover': {
       const limit = flags.limit !== undefined ? Number(flags.limit) : 25;
@@ -272,6 +289,77 @@ async function main() {
     case 'peers':
       printJson({ liveAvailable: hasAgentApiEnv(), peers: listPeers() });
       break;
+    case 'watch-self': {
+      const convId =
+        (typeof flags.conversation === 'string' && flags.conversation.trim()) ||
+        process.env.ANTIGRAVITY_CONVERSATION_ID ||
+        '';
+      if (!convId || !hasAgentApiEnv()) {
+        printJson({
+          ok: false,
+          watching: false,
+          reason: 'ANTIGRAVITY_CONVERSATION_ID or Language Server environment not available in this shell.',
+        });
+        break;
+      }
+      const repoPath = typeof flags.repo === 'string' ? flags.repo : process.cwd();
+      const peer = registerPeer({
+        peerId: typeof flags.peer === 'string' ? flags.peer : undefined,
+        repoPath,
+        conversationId: convId,
+        agentType: 'agy',
+      });
+      if (flags.foreground) {
+        const existing = getLiveWatcherInfo(convId);
+        if (existing && existing.pid !== process.pid) {
+          printJson({
+            ok: true,
+            watching: true,
+            alreadyRunning: true,
+            peerId: peer.peerId,
+            conversationId: convId,
+            watcher: existing,
+          });
+          break;
+        }
+        await runDaemonLoop({
+          conversationId: convId,
+          peerId: peer.peerId,
+          repoPath: peer.repoPath || repoPath,
+          onReady: (record) => {
+            printJson({
+              ok: true,
+              watching: true,
+              mode: 'foreground_daemon',
+              peerId: peer.peerId,
+              conversationId: convId,
+              watcher: record,
+            });
+          },
+        });
+        await new Promise(() => {});
+        break;
+      }
+      ensureSelfWatcherRunning({
+        conversationId: convId,
+        peerId: peer.peerId,
+        repoPath: peer.repoPath || repoPath,
+      });
+      let watcher = getLiveWatcherInfo(convId);
+      const deadline = Date.now() + 1200;
+      while (!watcher && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 60));
+        watcher = getLiveWatcherInfo(convId);
+      }
+      printJson({
+        ok: Boolean(watcher),
+        watching: Boolean(watcher),
+        peerId: peer.peerId,
+        conversationId: convId,
+        watcher,
+      });
+      break;
+    }
     case 'bind': {
       if (!flags.peer || !flags.conversation) {
         throw new Error('bind requires --peer <id> --conversation <conversationId>');
@@ -343,8 +431,10 @@ async function main() {
         [
           'Usage: node src/cli.mjs <command> [options]',
           'Commands:',
-          '  discover [--limit <n>]',
+          '  discover   [--limit <n>]',
           '  peers',
+          '  watch-self [--peer <id>] [--repo <path>]',
+          '  bind       --peer <id> --conversation <convId> [--repo <path>]',
           '  send     --to <peer|repo|convId> --title <t> --body <b> [--from <id>] [--kind <k>] [--priority <p>] [--no-push] [--wake-claude]',
           '  push     --id <msgId> [--to-conversation <convId>] [--wake-claude]',
           '  reply    --id <msgId> --body <b> [--status done|rejected] [--from <id>] [--no-push] [--wake-claude]',

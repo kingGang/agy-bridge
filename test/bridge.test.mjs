@@ -26,7 +26,9 @@ const MCP_PATH = path.join(PROJECT_ROOT, 'src', 'mcp-server.mjs');
 function makeTempEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bridge-test-'));
   const prev = process.env.AGY_BRIDGE_DIR;
+  const prevDisable = process.env.AGY_BRIDGE_DISABLE_WATCHER;
   process.env.AGY_BRIDGE_DIR = dir;
+  process.env.AGY_BRIDGE_DISABLE_WATCHER = '1';
   return {
     dir,
     cleanup() {
@@ -35,7 +37,12 @@ function makeTempEnv() {
       } else {
         process.env.AGY_BRIDGE_DIR = prev;
       }
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (prevDisable === undefined) {
+        delete process.env.AGY_BRIDGE_DISABLE_WATCHER;
+      } else {
+        process.env.AGY_BRIDGE_DISABLE_WATCHER = prevDisable;
+      }
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 });
     },
   };
 }
@@ -1203,6 +1210,167 @@ test('live snapshot winner overrides stale disk transient timestamp, and bind pi
     assert.equal(resolvePeer('punkCICD')?.pinnedConversationId, 'conv-new');
   } finally {
     await mock.close();
+    env.cleanup();
+  }
+});
+
+test('multi-process self-watcher delivers message into target process own LS instead of sender LS', async () => {
+  const env = makeTempEnv();
+  const senderRepo = path.join(env.dir, 'sender-repo');
+  const targetRepo = path.join(env.dir, 'target-repo');
+  fs.mkdirSync(senderRepo, { recursive: true });
+  fs.mkdirSync(targetRepo, { recursive: true });
+
+  // Mock agy records WHICH ANTIGRAVITY_LS_ADDRESS was used when send-message ran!
+  const sendLogPath = path.join(env.dir, 'ls-pushes.ndjson');
+  const mockAgyPath = path.join(env.dir, 'mock-agy-ls.mjs');
+  fs.writeFileSync(
+    mockAgyPath,
+    `import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] === 'agentapi' && args[1] === 'send-message') {
+  const rest = args.slice(2).filter(a => !a.startsWith('--title='));
+  fs.appendFileSync(${JSON.stringify(sendLogPath)}, JSON.stringify({
+    lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS,
+    recipient: rest[0],
+    content: rest[1],
+  }) + '\\n');
+  process.stdout.write('ok');
+} else {
+  process.stdout.write('{}');
+}
+`,
+    'utf8'
+  );
+
+  // Target process LS TCP server (portB) and Sender process LS TCP server (portA)
+  const targetLsServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ conversations: [] }));
+  });
+  const senderLsServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ conversations: [] }));
+  });
+  await new Promise((r) => targetLsServer.listen(0, '127.0.0.1', r));
+  await new Promise((r) => senderLsServer.listen(0, '127.0.0.1', r));
+  const targetLsAddr = `127.0.0.1:${targetLsServer.address().port}`;
+  const senderLsAddr = `127.0.0.1:${senderLsServer.address().port}`;
+
+  // Spawn target window's self-watcher directly (inheriting targetLsAddr in RAM)
+  const watcherPath = path.join(PROJECT_ROOT, 'src', 'self-watcher.mjs');
+  const watcherChild = spawn(
+    process.execPath,
+    [watcherPath, '--run-daemon', '--conversation=conv-target-tui', '--peer=target-repo', `--repo=${targetRepo}`],
+    {
+      cwd: PROJECT_ROOT,
+      env: {
+        ...process.env,
+        AGY_BRIDGE_DIR: env.dir,
+        ANTIGRAVITY_LS_ADDRESS: targetLsAddr,
+        ANTIGRAVITY_CSRF_TOKEN: 'target-secret-csrf',
+        AGY_BRIDGE_AGENTAPI_EXE: mockAgyPath,
+      },
+      stdio: 'ignore',
+    }
+  );
+
+  try {
+    registerPeer({
+      peerId: 'target-repo',
+      agentType: 'agy',
+      repoPath: targetRepo,
+      conversationId: 'conv-target-tui',
+    });
+
+    // Wait briefly for watcher lockfile to appear
+    await new Promise((r) => setTimeout(r, 250));
+
+    // Sender runs cli.mjs send with senderLsAddr (!== targetLsAddr)
+    const sendRes = await runNodeScript(
+      CLI_PATH,
+      ['send', '--to', 'target-repo', '--from', 'sender-repo', '--title', 'Live TUI Wakeup', '--body', 'Hello Target TUI'],
+      {
+        cwd: senderRepo,
+        env: {
+          AGY_BRIDGE_DIR: env.dir,
+          ANTIGRAVITY_LS_ADDRESS: senderLsAddr,
+          ANTIGRAVITY_CSRF_TOKEN: 'sender-secret-csrf',
+          ANTIGRAVITY_APP_DATA_DIR: path.join(env.dir, 'antigravity-cli'),
+          AGY_BRIDGE_AGENTAPI_EXE: mockAgyPath,
+        },
+      }
+    );
+
+    assert.equal(sendRes.code, 0, sendRes.stderr);
+    const sendData = JSON.parse(sendRes.stdout);
+    assert.equal(sendData.pushed, true);
+    assert.equal(sendData.deliveryMode, 'self_watcher_push');
+    assert.equal(sendData.targetConversationId, 'conv-target-tui');
+
+    const pushes = fs
+      .readFileSync(sendLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(pushes.length, 1);
+    // Crucial assertion: delivered via TARGET's LS port, NOT sender's LS port!
+    assert.equal(pushes[0].lsAddress, targetLsAddr);
+    assert.notEqual(pushes[0].lsAddress, senderLsAddr);
+
+    // Once live watcher is running, hook.mjs with AGY_BRIDGE_ENABLE_WATCHER=1 stays completely silent ({})
+    const hookWithWatcher = await runNodeScript(
+      HOOK_PATH,
+      [],
+      {
+        stdinJson: {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-target-tui',
+          workspacePaths: [targetRepo],
+          cwd: targetRepo,
+        },
+        env: {
+          AGY_BRIDGE_DIR: env.dir,
+          AGY_BRIDGE_DISABLE_WATCHER: '0',
+          AGY_BRIDGE_ENABLE_WATCHER: '1',
+          ANTIGRAVITY_LS_ADDRESS: '',
+          ANTIGRAVITY_CSRF_TOKEN: '',
+        },
+      }
+    );
+    assert.equal(hookWithWatcher.code, 0);
+    assert.deepEqual(JSON.parse(hookWithWatcher.stdout), {});
+
+    // Whereas for an unwatched conversation, hook.mjs injects the one-time watch-self --foreground bootstrap
+    const hookWithoutWatcher = await runNodeScript(
+      HOOK_PATH,
+      [],
+      {
+        stdinJson: {
+          hookEventName: 'SessionStart',
+          conversationId: 'conv-unwatched-tui',
+          workspacePaths: [senderRepo],
+          cwd: senderRepo,
+        },
+        env: {
+          AGY_BRIDGE_DIR: env.dir,
+          AGY_BRIDGE_DISABLE_WATCHER: '0',
+          AGY_BRIDGE_ENABLE_WATCHER: '1',
+          ANTIGRAVITY_LS_ADDRESS: '',
+          ANTIGRAVITY_CSRF_TOKEN: '',
+        },
+      }
+    );
+    assert.equal(hookWithoutWatcher.code, 0);
+    const bootOut = JSON.parse(hookWithoutWatcher.stdout);
+    assert.ok(
+      bootOut.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('watch-self --foreground')
+    );
+  } finally {
+    watcherChild.kill();
+    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => targetLsServer.close(r));
+    await new Promise((r) => senderLsServer.close(r));
     env.cleanup();
   }
 });

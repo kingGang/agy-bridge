@@ -62,7 +62,7 @@ git clone https://github.com/kingGang/agy-bridge.git
 agy plugin install ./agy-bridge
 ```
 
-**方式 B：开发模式挂载（源码修改即时生效）**
+**方式 B：开发模式同步安装（自动移除旧 Junction 并同步真实插件目录，兼容 Windows 实时热加载）**
 - Windows (PowerShell)：
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\agy-bridge\scripts\install.ps1
@@ -71,6 +71,8 @@ agy plugin install ./agy-bridge
   ```bash
   bash ./agy-bridge/scripts/install.sh
   ```
+
+> **多终端窗口实时渲染机制（v0.4.0+）**：在 Windows / 多终端 CLI 下，每个 `agy` 终端进程拥有独立的本地 Language Server 端口。`agy-bridge` 通过 `SessionStart` / `PreInvocation` Hook 自动在每个终端内按需拉起内存级 `watch-self --foreground` 守护任务（零凭证落盘），确保跨窗口通知直接在**目标终端自己的 TUI 屏幕**上实时流式渲染，不会在发送方后台静默偷跑。
 
 校验插件状态：
 ```bash
@@ -149,6 +151,8 @@ node src/cli.mjs ui
 |---|---|
 | `discover [--limit 25]` | 扫描 Antigravity `ListConversations` 并同步本机所有 AGY 仓库会话。 |
 | `peers` | 查看所有已登记节点（AGY / Claude Code / Cursor 等）。 |
+| `watch-self [--foreground]` | 为当前 AGY 终端窗口启动内存级实时监听守护进程（Hook 会在首次交互时自动拉起）。 |
+| `bind --peer <id> --conversation <uuid>` | 将某仓库显式固定绑定到指定活跃会话窗口。 |
 | `diff [--repo <path>] [--base <ref>]` | 提取 Git 改动并按文件类型分类输出 JSON。 |
 | `send --to <target> --title <t> --body <b> [--no-push] [--wake-claude]` | 发送消息并按目标适配器自动推送或入队。 |
 | `push --id <msgId> [--to-conversation <convId>] [--wake-claude]` | 对总线中已有消息触发一次主动推送唤醒。 |

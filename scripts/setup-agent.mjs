@@ -154,20 +154,106 @@ function setupCopilot({ srcDir }) {
   };
 }
 
-function setupAgy() {
-  const rootDir = path.resolve(resolveSrcDir(), '..');
+function copyDirRecursive(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const srcChild = path.join(src, entry.name);
+    const destChild = path.join(dest, entry.name);
+    if (entry.isDirectory()) {
+      copyDirRecursive(srcChild, destChild);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcChild, destChild);
+    }
+  }
+}
+
+function setupAgy({ srcDir, apply, remove }) {
+  const rootDir = path.resolve(srcDir, '..');
+  const configRoot = path.join(os.homedir(), '.gemini', 'config');
+  const pluginsRoot = path.join(configRoot, 'plugins');
+  const pluginDest = path.join(pluginsRoot, 'agy-bridge');
+  const globalHooksPath = path.join(configRoot, 'hooks.json');
+
+  const cleanDuplicateGlobalHooks = () => {
+    if (!fs.existsSync(globalHooksPath)) return;
+    const current = readJsonOrEmpty(globalHooksPath);
+    if (!('agy-bridge' in current)) return;
+    delete current['agy-bridge'];
+    if (Object.keys(current).length === 0) {
+      try {
+        fs.unlinkSync(globalHooksPath);
+      } catch {}
+    } else {
+      fs.writeFileSync(globalHooksPath, JSON.stringify(current, null, 2) + '\n', 'utf8');
+    }
+  };
+
+  if (remove) {
+    cleanDuplicateGlobalHooks();
+    if (fs.existsSync(pluginDest)) {
+      const st = fs.lstatSync(pluginDest);
+      if (st.isSymbolicLink()) {
+        fs.unlinkSync(pluginDest);
+      } else {
+        fs.rmSync(pluginDest, { recursive: true, force: true });
+      }
+    }
+    return { target: 'agy', removed: true, pluginDest };
+  }
+
+  if (apply) {
+    fs.mkdirSync(pluginsRoot, { recursive: true });
+    // Clean stale .install-* staging folders
+    for (const name of fs.readdirSync(pluginsRoot)) {
+      if (name.startsWith('.install-')) {
+        try {
+          fs.rmSync(path.join(pluginsRoot, name), { recursive: true, force: true });
+        } catch {}
+      }
+    }
+    // Remove legacy symlink/junction without touching target files
+    try {
+      const st = fs.lstatSync(pluginDest);
+      if (st.isSymbolicLink()) {
+        fs.rmSync(pluginDest, { recursive: false, force: true });
+      }
+    } catch {}
+
+    fs.mkdirSync(pluginDest, { recursive: true });
+    const dirsToCopy = ['assets', 'docs', 'rules', 'scripts', 'skills', 'src'];
+    const filesToCopy = [
+      'hooks.json',
+      'mcp_config.json',
+      'plugin.json',
+      'package.json',
+      'README.md',
+      'README.en.md',
+      'LICENSE',
+    ];
+    for (const d of dirsToCopy) {
+      const s = path.join(rootDir, d);
+      if (fs.existsSync(s)) copyDirRecursive(s, path.join(pluginDest, d));
+    }
+    for (const f of filesToCopy) {
+      const s = path.join(rootDir, f);
+      if (fs.existsSync(s)) fs.copyFileSync(s, path.join(pluginDest, f));
+    }
+    cleanDuplicateGlobalHooks();
+  }
+
   return {
     target: 'agy',
-    applied: false,
+    applied: Boolean(apply),
+    pluginDest,
     installCommand: `agy plugin install "${toPosix(rootDir)}"`,
-    devLinkWindows: `powershell -ExecutionPolicy Bypass -File "${toPosix(path.join(rootDir, 'scripts', 'install.ps1'))}"`,
-    devLinkUnix: `bash "${toPosix(path.join(rootDir, 'scripts', 'install.sh'))}"`,
+    syncCommand: `node "${toPosix(path.join(rootDir, 'scripts', 'setup-agent.mjs'))}" --target agy --apply`,
   };
 }
 
 const flags = parseArgs(process.argv.slice(2));
 const target = String(flags.target || '').trim().toLowerCase();
 const apply = Boolean(flags.apply);
+const remove = Boolean(flags.remove);
 const srcDir = resolveSrcDir();
 
 let result;
@@ -187,7 +273,7 @@ switch (target) {
     break;
   case 'agy':
   case 'antigravity':
-    result = setupAgy();
+    result = setupAgy({ srcDir, apply, remove });
     break;
   default:
     process.stderr.write(

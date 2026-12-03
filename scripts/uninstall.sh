@@ -1,17 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LINK_PATH="${HOME}/.gemini/config/plugins/agy-bridge"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_ROOT="${HOME}/.gemini/config"
+LINK_PATH="${CONFIG_ROOT}/plugins/agy-bridge"
 
-if [ ! -e "${LINK_PATH}" ] && [ ! -L "${LINK_PATH}" ]; then
-  echo "Not installed: ${LINK_PATH} does not exist."
-  exit 0
+if [ -L "${LINK_PATH}" ]; then
+  rm -f "${LINK_PATH}"
 fi
 
-if [ ! -L "${LINK_PATH}" ]; then
-  echo "Error: Refusing to remove non-symlink path: ${LINK_PATH}" >&2
-  exit 1
-fi
-
-rm -f "${LINK_PATH}"
-echo "Removed symlink: ${LINK_PATH}"
+node "${SCRIPT_DIR}/setup-agent.mjs" --target agy --remove >/dev/null
+echo "Uninstalled agy-bridge plugin from: ${LINK_PATH}"

@@ -12,7 +12,7 @@ description: >-
 
 `agy-bridge` 通过统一本地消息总线（`~/.agy-bridge`）让本机不同仓库的 **Antigravity (AGY)**、**Claude Code**、**Cursor**、**Codex** 会话默认互通：
 
-- **AGY 会话**：自动发现（`ConversationService/ListConversations`）+ 原生直接推送唤醒（`agy agentapi send-message`）+ `SessionStart` / `PreInvocation` Hook 离线兜底。
+- **AGY 会话**：自动发现（`ConversationService/ListConversations`）+ 每终端独立内存守护（`watch-self --foreground`，由 `SessionStart`/`PreInvocation` Hook 自动按需拉起，确保通知在目标终端自己的 TUI 屏幕实时渲染）+ Hook 离线兜底。
 - **Claude Code 会话**：通过 `claude-hook.mjs`（`SessionStart` + `UserPromptSubmit`）自动注入上下文，也支持 `--wake-claude` / `wakeClaude: true` 主动 `claude -r` 唤醒。
 - **Cursor / Codex / Copilot**：通过通用 Stdio MCP 工具（`bridge_inbox` / `bridge_send` / `bridge_reply`）无缝互通。
 

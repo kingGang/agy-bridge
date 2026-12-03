@@ -7,10 +7,16 @@ import {
   listPeers,
   registerPeer,
   resolvePeer,
+  getMessageById,
+  setMessageTargetConversation,
+  claimPendingMessageForPush,
+  revertClaimedMessageToPending,
   markMessagePushed,
   formatMessagesForPrompt,
   formatCliCommand,
   parseTimestampMs,
+  getLiveWatcherInfo,
+  extractLsPort,
 } from './store.mjs';
 
 /**
@@ -257,8 +263,13 @@ export function pushToConversation({ conversationId, title, content } = {}) {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Attempt to natively push a bridge message into the target AGY conversation.
+ * Prefers the target window's own in-memory self-watcher so multi-process CLI TUI screens render live.
  */
 export async function tryNativePushForMessage(
   message,
@@ -270,7 +281,9 @@ export async function tryNativePushForMessage(
     await discoverAndSyncPeers({ pageSize: 15, maxMetadataLookups: 5 });
   }
 
-  const resolvedPeer = (!alreadySynced && hasAgentApiEnv() ? null : targetPeer) || resolvePeer(message.toResolvedPeerId || message.to);
+  const resolvedPeer =
+    (!alreadySynced && hasAgentApiEnv() ? null : targetPeer) ||
+    resolvePeer(message.toResolvedPeerId || message.to);
   const convId =
     explicitConversationId ||
     resolvedPeer?.conversationId ||
@@ -285,6 +298,27 @@ export async function tryNativePushForMessage(
     };
   }
 
+  // 1. If target window has its own live self-watcher, let THAT window push into its own LS
+  //    so its terminal TUI visibly renders the turn on screen!
+  const liveWatcher = getLiveWatcherInfo(convId);
+  if (liveWatcher) {
+    setMessageTargetConversation(message.id, convId);
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const latest = getMessageById(message.id);
+      if (latest && latest.status === 'pushed') {
+        return {
+          pushed: true,
+          deliveryMode: 'self_watcher_push',
+          targetConversationId: convId,
+          watcherPid: liveWatcher.pid,
+          message: latest,
+        };
+      }
+      await sleepMs(60);
+    }
+  }
+
   if (!hasAgentApiEnv()) {
     return {
       pushed: false,
@@ -295,14 +329,42 @@ export async function tryNativePushForMessage(
     };
   }
 
+  // 2. Guard against multi-process CLI headless hijacking:
+  //    In Antigravity CLI, each terminal runs a separate LS port. Pushing a different convId into
+  //    the sender's LS runs it invisibly in the sender's background and desyncs the target TUI!
+  const isCliSurface = String(process.env.ANTIGRAVITY_APP_DATA_DIR || '')
+    .toLowerCase()
+    .includes('antigravity-cli');
+  const isMockTest = Boolean(process.env.AGY_BRIDGE_AGENTAPI_EXE);
+  const isSameConversation = convId === process.env.ANTIGRAVITY_CONVERSATION_ID;
+  const isSameLsPort = Boolean(
+    liveWatcher && liveWatcher.lsPort && liveWatcher.lsPort === extractLsPort()
+  );
+
+  if (isCliSurface && !isMockTest && !isSameConversation && !isSameLsPort) {
+    setMessageTargetConversation(message.id, convId);
+    return {
+      pushed: false,
+      deliveryMode: 'awaiting_target_window_hook',
+      targetConversationId: convId,
+      reason:
+        'Target CLI window does not have an active self-watcher yet (either closed or opened before global hooks were installed). Message is queued and will auto-deliver when that window runs a turn or restarts (`agy -c`).',
+    };
+  }
+
+  const claimed =
+    message.status === 'pending'
+      ? claimPendingMessageForPush(message.id, { conversationId: convId, pid: process.pid }) || message
+      : message;
+
   const pushRes = pushToConversation({
     conversationId: convId,
-    title: `[agy-bridge] ${message.title}`,
-    content: formatMessagesForPrompt([message]),
+    title: `[agy-bridge] ${claimed.title}`,
+    content: formatMessagesForPrompt([claimed]),
   });
 
   if (pushRes.pushed) {
-    const updatedMsg = markMessagePushed(message.id, { conversationId: convId });
+    const updatedMsg = markMessagePushed(claimed.id, { conversationId: convId });
     return {
       pushed: true,
       deliveryMode: 'native_push',
@@ -312,6 +374,7 @@ export async function tryNativePushForMessage(
     };
   }
 
+  revertClaimedMessageToPending(claimed.id);
   return {
     pushed: false,
     deliveryMode: 'offline_inbox',

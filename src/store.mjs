@@ -29,10 +29,57 @@ export function getBridgeDir() {
     : path.join(os.homedir(), '.agy-bridge');
   const peersDir = path.join(root, 'peers');
   const messagesDir = path.join(root, 'messages');
+  const watchersDir = path.join(root, 'watchers');
   const eventsPath = path.join(root, 'events.log');
   fs.mkdirSync(peersDir, { recursive: true });
   fs.mkdirSync(messagesDir, { recursive: true });
-  return { root, peersDir, messagesDir, eventsPath };
+  fs.mkdirSync(watchersDir, { recursive: true });
+  return { root, peersDir, messagesDir, watchersDir, eventsPath };
+}
+
+export function getWatchersDir() {
+  return getBridgeDir().watchersDir;
+}
+
+export function extractLsPort(lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS) {
+  if (!lsAddress || typeof lsAddress !== 'string') return null;
+  const idx = lsAddress.lastIndexOf(':');
+  if (idx === -1) return null;
+  const p = Number(lsAddress.slice(idx + 1));
+  return Number.isInteger(p) && p > 0 ? p : null;
+}
+
+export function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+export function getWatcherFilePath(conversationId) {
+  return path.join(getWatchersDir(), `${slugify(conversationId)}.json`);
+}
+
+export function getLiveWatcherInfo(conversationId) {
+  if (!conversationId) return null;
+  const filePath = getWatcherFilePath(conversationId);
+  const info = safeReadJson(filePath);
+  if (!info || !info.pid) return null;
+  if (!isPidAlive(info.pid)) {
+    try {
+      fs.unlinkSync(filePath);
+    } catch {}
+    return null;
+  }
+  return info;
+}
+
+export function hasLiveSelfWatcher(conversationId) {
+  return Boolean(getLiveWatcherInfo(conversationId));
 }
 
 /**
@@ -366,6 +413,16 @@ export function registerPeer({
     shouldUpdateConv = false;
   } else if (
     !pinConversation &&
+    fileExisting?.conversationId &&
+    conversationId &&
+    conversationId !== fileExisting.conversationId &&
+    hasLiveSelfWatcher(fileExisting.conversationId) &&
+    !hasLiveSelfWatcher(conversationId)
+  ) {
+    // Never let an un-watched idle conversation overwrite a currently open window with a live self-watcher.
+    shouldUpdateConv = false;
+  } else if (
+    !pinConversation &&
     fileExisting?.pinnedConversationId &&
     conversationId &&
     conversationId !== fileExisting.pinnedConversationId
@@ -566,6 +623,7 @@ export function listPeers() {
     }
     return {
       ...peer,
+      watcherAlive: Boolean(peer.conversationId && hasLiveSelfWatcher(peer.conversationId)),
       pendingCount,
       deliveredCount,
       pushedCount,
@@ -711,6 +769,7 @@ export function sendMessage({
     to: String(to).trim(),
     toKey: slugify(to),
     toResolvedPeerId: targetPeer ? targetPeer.peerId : null,
+    targetConversationId: targetPeer?.conversationId || null,
     title: String(title).trim(),
     body: String(body).trim(),
     changes: Array.isArray(changes) ? changes : [],
@@ -750,6 +809,61 @@ export function getMessageById(messageId) {
   if (!messageId) return null;
   const target = readAllMessagesWithFiles().find((item) => item.data.id === String(messageId).trim());
   return target ? target.data : null;
+}
+
+/**
+ * Set or update targetConversationId on a pending message so the matching self-watcher wakes up.
+ */
+export function setMessageTargetConversation(messageId, conversationId) {
+  const allItems = readAllMessagesWithFiles();
+  const target = allItems.find((item) => item.data.id === String(messageId).trim());
+  if (!target) return null;
+  const updated = {
+    ...target.data,
+    targetConversationId: conversationId || null,
+  };
+  atomicWriteJson(target.filePath, updated);
+  return updated;
+}
+
+/**
+ * Atomically claim a pending message ('pending' -> 'pushing') before invoking send-message.
+ */
+export function claimPendingMessageForPush(messageId, { conversationId, pid } = {}) {
+  const allItems = readAllMessagesWithFiles();
+  const target = allItems.find((item) => item.data.id === String(messageId).trim());
+  if (!target || target.data.status !== 'pending') {
+    return null;
+  }
+  const updated = {
+    ...target.data,
+    status: 'pushing',
+    claimingPid: pid || process.pid,
+    claimingConversationId: conversationId || null,
+    claimedAt: new Date().toISOString(),
+  };
+  atomicWriteJson(target.filePath, updated);
+  return updated;
+}
+
+/**
+ * Revert a 'pushing' message back to 'pending' if pushToConversation failed.
+ */
+export function revertClaimedMessageToPending(messageId) {
+  const allItems = readAllMessagesWithFiles();
+  const target = allItems.find((item) => item.data.id === String(messageId).trim());
+  if (!target || target.data.status !== 'pushing') {
+    return null;
+  }
+  const updated = {
+    ...target.data,
+    status: 'pending',
+    claimingPid: null,
+    claimingConversationId: null,
+    claimedAt: null,
+  };
+  atomicWriteJson(target.filePath, updated);
+  return updated;
 }
 
 /**
@@ -1015,11 +1129,15 @@ export function formatMessagesForPrompt(messages) {
   });
 
   const lastId = messages[messages.length - 1]?.id || '<messageId>';
+  const allReplies = messages.every((m) => m.kind === 'reply');
+  const footer = allReplies
+    ? '这是一条回执确认消息（`kind=reply`），请直接向用户汇报对方处理结果，**不要**再次调用 `bridge_reply` 回复，避免循环回执。'
+    : `请根据上述消息核对并处理当前仓库变更。处理完成后，请调用 \`bridge_reply\`（或执行 \`${formatCliCommand(`reply --id ${lastId} --body "..."`)}\`）回执发送方（会自动实时推送回对方会话）。`;
   return [
     `[agy-bridge] 收到 ${messages.length} 条来自其他 AGY 会话的跨仓库协作消息：`,
     '',
     ...blocks,
     '',
-    `请根据上述消息核对并处理当前仓库变更。处理完成后，请调用 \`bridge_reply\`（或执行 \`${formatCliCommand(`reply --id ${lastId} --body "..."`)}\`）回执发送方（会自动实时推送回对方会话）。`,
+    footer,
   ].join('\n');
 }

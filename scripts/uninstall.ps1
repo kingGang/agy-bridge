@@ -1,17 +1,16 @@
 $ErrorActionPreference = 'Stop'
 
-$linkPath = Join-Path $env:USERPROFILE '.gemini\config\plugins\agy-bridge'
+$configRoot = Join-Path $env:USERPROFILE '.gemini\config'
+$linkPath = Join-Path $configRoot 'plugins\agy-bridge'
+$setupScript = Join-Path $PSScriptRoot 'setup-agent.mjs'
 
-if (-not (Test-Path -LiteralPath $linkPath)) {
-  Write-Host "Not installed: $linkPath does not exist."
-  exit 0
+if (Test-Path -LiteralPath $linkPath) {
+  $item = Get-Item -LiteralPath $linkPath -Force
+  $isReparse = [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+  if ($isReparse) {
+    cmd /c rmdir "$linkPath" | Out-Null
+  }
 }
 
-$item = Get-Item -LiteralPath $linkPath -Force
-$isReparse = [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
-if (-not $isReparse) {
-  throw "Refusing to remove non-junction path: $linkPath"
-}
-
-[System.IO.Directory]::Delete($linkPath)
-Write-Host "Removed junction: $linkPath"
+node $setupScript --target agy --remove | Out-Null
+Write-Host "Uninstalled agy-bridge plugin from: $linkPath"

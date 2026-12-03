@@ -49,9 +49,11 @@ git clone https://github.com/kingGang/agy-bridge.git
 agy plugin install ./agy-bridge
 ```
 
-Or link for local development:
+Or sync directly from a local checkout (automatically replaces legacy junctions/symlinks with a real plugin directory for live hot-reload):
 - Windows: `powershell -ExecutionPolicy Bypass -File .\agy-bridge\scripts\install.ps1`
 - macOS / Linux: `bash ./agy-bridge/scripts/install.sh`
+
+> **Multi-Process CLI Live TUI Rendering (v0.4.0+)**: Each `agy` CLI terminal runs its own local Language Server port. `agy-bridge` uses `SessionStart` / `PreInvocation` hooks to automatically bootstrap a per-window in-memory `watch-self --foreground` daemon (zero credentials ever written to disk), ensuring cross-repo notifications wake up and stream visibly on the **target terminal's own TUI screen**.
 
 ### Claude Code / Cursor / Codex / Copilot
 

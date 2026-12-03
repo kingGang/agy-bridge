@@ -1140,3 +1140,69 @@ test('send refreshes ListConversations even when peer exists and routes to newes
     env.cleanup();
   }
 });
+
+test('live snapshot winner overrides stale disk transient timestamp, and bind pins target window', async () => {
+  const env = makeTempEnv();
+  const cicdRepo = path.join(env.dir, 'punkCICD');
+  fs.mkdirSync(cicdRepo, { recursive: true });
+
+  // Simulate conv-old having recorded a transient high updateTime (09:31:55Z) while running earlier.
+  registerPeer({
+    peerId: 'punkCICD',
+    agentType: 'agy',
+    repoPath: cicdRepo,
+    conversationId: 'conv-old',
+    conversationUpdatedAt: '2026-12-03T09:31:55Z',
+  });
+
+  // Now conv-old finished and reverted to 08:38:28Z, while conv-new is at 09:21:24Z (< stale disk 09:31:55Z).
+  const mock = await startMockAntigravityEnv(env.dir, {
+    conversations: [
+      {
+        id: 'conv-new',
+        metadata: { parentConversationId: '', createTime: '2026-12-03T09:20:53Z' },
+        annotations: { title: 'New Window' },
+        state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-03T09:21:24Z' },
+      },
+      {
+        id: 'conv-old',
+        metadata: { parentConversationId: '', createTime: '2026-11-25T07:25:07Z' },
+        annotations: { title: 'Old Window' },
+        state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-03T08:38:28Z' },
+      },
+    ],
+    workspaceByConv: {
+      'conv-new': cicdRepo,
+      'conv-old': cicdRepo,
+    },
+  });
+
+  try {
+    const syncRes = await runNodeScript(
+      CLI_PATH,
+      ['discover'],
+      {
+        env: {
+          AGY_BRIDGE_DIR: env.dir,
+          ANTIGRAVITY_LS_ADDRESS: mock.lsAddress,
+          ANTIGRAVITY_CSRF_TOKEN: mock.csrfToken,
+          AGY_BRIDGE_AGENTAPI_EXE: mock.mockAgyPath,
+        },
+      }
+    );
+    assert.equal(syncRes.code, 0, syncRes.stderr);
+    assert.equal(resolvePeer('punkCICD')?.conversationId, 'conv-new');
+
+    // Pin conv-new explicitly via bind; even if conv-old transiently updates later, conv-new stays pinned.
+    const bindRes = await runNodeScript(
+      CLI_PATH,
+      ['bind', '--peer', 'punkCICD', '--conversation', 'conv-new'],
+      { env: { AGY_BRIDGE_DIR: env.dir } }
+    );
+    assert.equal(bindRes.code, 0, bindRes.stderr);
+    assert.equal(resolvePeer('punkCICD')?.pinnedConversationId, 'conv-new');
+  } finally {
+    await mock.close();
+    env.cleanup();
+  }
+});

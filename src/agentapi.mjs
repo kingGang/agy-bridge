@@ -155,7 +155,8 @@ export async function discoverAndSyncPeers({ pageSize = 25, maxMetadataLookups =
     }
   }
 
-  // Sort most recently updated first, skipping subagents/child conversations.
+  // Sort current live snapshot by updateTime/createTime (preserving server recency order on ties),
+  // skipping subagents/child conversations.
   const topLevel = conversations
     .filter((c) => c?.id && !c?.metadata?.parentConversationId)
     .sort((a, b) => {
@@ -166,12 +167,14 @@ export async function discoverAndSyncPeers({ pageSize = 25, maxMetadataLookups =
 
   let metadataLookups = 0;
   let discoveredCount = 0;
+  const seenPrimaryRepo = new Set();
 
   for (const conv of topLevel) {
     const convId = String(conv.id);
     const title = conv?.annotations?.title || conv?.state?.summary || undefined;
     const runState = conv?.state?.runState || undefined;
     const updatedAt = conv?.state?.updateTime || conv?.metadata?.createTime || undefined;
+    const createdAt = conv?.metadata?.createTime || undefined;
 
     let workspacePath = knownByConvId.get(convId)?.repoPath || null;
     if (!workspacePath) {
@@ -183,6 +186,13 @@ export async function discoverAndSyncPeers({ pageSize = 25, maxMetadataLookups =
 
     if (!workspacePath) continue;
 
+    const repoKey =
+      process.platform === 'win32'
+        ? path.resolve(workspacePath).toLowerCase()
+        : path.resolve(workspacePath);
+    const isSecondaryForRepo = seenPrimaryRepo.has(repoKey);
+    seenPrimaryRepo.add(repoKey);
+
     registerPeer({
       repoPath: workspacePath,
       conversationId: convId,
@@ -190,7 +200,8 @@ export async function discoverAndSyncPeers({ pageSize = 25, maxMetadataLookups =
       summary: title,
       runState,
       conversationUpdatedAt: updatedAt,
-      updateExistingConversationOnlyIfNewer: true,
+      conversationCreatedAt: createdAt,
+      keepExistingConversation: isSecondaryForRepo,
     });
     discoveredCount++;
   }

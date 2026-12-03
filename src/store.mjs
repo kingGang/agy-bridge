@@ -313,7 +313,10 @@ export function registerPeer({
   watching,
   runState,
   conversationUpdatedAt,
+  conversationCreatedAt,
+  pinConversation = false,
   updateExistingConversationOnlyIfNewer = false,
+  keepExistingConversation = false,
 } = {}) {
   const { peersDir } = getBridgeDir();
   const allPeers = readAllPeersRaw();
@@ -359,7 +362,21 @@ export function registerPeer({
   const incomingUpdatedAt = conversationUpdatedAt || null;
 
   let shouldUpdateConv = true;
-  if (
+  if (keepExistingConversation && fileExisting?.conversationId) {
+    shouldUpdateConv = false;
+  } else if (
+    !pinConversation &&
+    fileExisting?.pinnedConversationId &&
+    conversationId &&
+    conversationId !== fileExisting.pinnedConversationId
+  ) {
+    const pinnedAtMs = parseTimestampMs(fileExisting.pinnedAt);
+    const createdMs = parseTimestampMs(conversationCreatedAt);
+    // Keep pinned conversation unless a brand-new conversation was created after the pin.
+    if (!createdMs || createdMs <= pinnedAtMs) {
+      shouldUpdateConv = false;
+    }
+  } else if (
     updateExistingConversationOnlyIfNewer &&
     fileExisting?.conversationId &&
     existingUpdatedAt &&
@@ -417,6 +434,17 @@ export function registerPeer({
       ? mergedConversationUpdatedAt
       : mergedConversationUpdatedAt || fileExisting?.lastActivityAt || now;
 
+  const mergedPinnedConversationId = pinConversation
+    ? conversationId || fileExisting?.pinnedConversationId || null
+    : shouldUpdateConv && conversationId && fileExisting?.pinnedConversationId && conversationId !== fileExisting.pinnedConversationId
+      ? null
+      : fileExisting?.pinnedConversationId || null;
+  const mergedPinnedAt = pinConversation
+    ? now
+    : mergedPinnedConversationId
+      ? fileExisting?.pinnedAt || now
+      : null;
+
   const peerObj = {
     peerId: resolvedPeerId,
     safeId,
@@ -426,6 +454,8 @@ export function registerPeer({
     repoName: mergedRepoName,
     conversationId: mergedConversationId,
     sessionId: mergedSessionId,
+    pinnedConversationId: mergedPinnedConversationId,
+    pinnedAt: mergedPinnedAt,
     conversationUpdatedAt: mergedConversationUpdatedAt,
     runState: mergedRunState,
     knownConversations: mergedKnownConversations,

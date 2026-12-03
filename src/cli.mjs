@@ -272,6 +272,21 @@ async function main() {
     case 'peers':
       printJson({ liveAvailable: hasAgentApiEnv(), peers: listPeers() });
       break;
+    case 'bind': {
+      if (!flags.peer || !flags.conversation) {
+        throw new Error('bind requires --peer <id> --conversation <conversationId>');
+      }
+      const existing = resolvePeer(flags.peer);
+      const updated = registerPeer({
+        peerId: existing?.peerId || String(flags.peer),
+        repoPath: typeof flags.repo === 'string' ? flags.repo : existing?.repoPath,
+        conversationId: String(flags.conversation).trim(),
+        agentType: existing?.agentType || 'agy',
+        pinConversation: true,
+      });
+      printJson(updated);
+      break;
+    }
     case 'inbox':
       printJson(
         getInbox({

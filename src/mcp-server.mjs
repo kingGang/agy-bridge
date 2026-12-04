@@ -18,7 +18,7 @@ import { collectRepoChanges } from './diff.mjs';
 
 const SERVER_INFO = {
   name: 'agy-bridge',
-  version: '0.4.0',
+  version: '0.4.1',
 };
 
 const TOOLS = [

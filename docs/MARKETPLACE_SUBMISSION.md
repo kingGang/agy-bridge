@@ -29,7 +29,7 @@ Verified manifest requirements:
 
 - **Plugin Name (`name`)**: `agy-bridge`
 - **Display Name**: `AGY Bridge`
-- **Version**: `0.4.0`
+- **Version**: `0.4.1`
 - **Repository URL**: `https://github.com/kingGang/agy-bridge`
 - **Homepage / Docs URL**: `https://github.com/kingGang/agy-bridge#readme`
 - **License**: `MIT`

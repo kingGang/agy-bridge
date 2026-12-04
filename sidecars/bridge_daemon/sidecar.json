@@ -1,0 +1,7 @@
+{
+  "display_name": "AGY Bridge Daemon",
+  "description": "Background listener for Antigravity App that auto-discovers GUI projects and delivers incoming cross-repo notifications in real time.",
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always"
+}

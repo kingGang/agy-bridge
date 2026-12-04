@@ -16,7 +16,9 @@ description: >-
 - **Claude Code 会话**：通过 `claude-hook.mjs`（`SessionStart` + `UserPromptSubmit`）自动注入上下文，也支持 `--wake-claude` / `wakeClaude: true` 主动 `claude -r` 唤醒。
 - **Cursor / Codex / Copilot**：通过通用 Stdio MCP 工具（`bridge_inbox` / `bridge_send` / `bridge_reply`）无缝互通。
 
-> 终端调用 `cli.mjs` 时可使用 `~/.gemini/config/plugins/agy-bridge/src/cli.mjs`（Windows PowerShell 可用 `$env:USERPROFILE\.gemini\config\plugins\agy-bridge\src\cli.mjs`），或直接执行 MCP 返回的 `discoverCommand` / `pushCommand`。
+> **重要（GUI 桌面端 vs CLI 终端差异）**：
+> - **Antigravity 2.0 桌面端（GUI App）** 的 `run_command` 默认处于工作区沙箱中（禁止写 `~/.agy-bridge`），但 **`bridge_*` MCP 工具运行在沙箱之外**！因此在 GUI 桌面端中请始终直接调用 `bridge_list_peers` / `bridge_send` / `bridge_inbox` / `bridge_reply` / `bridge_collect_changes` MCP 工具，不要在 `run_command` 中执行 `cli.mjs` 写操作（如需 GUI 后台实时推送唤醒，可在 Antigravity App 中启用插件自带的 `agy-bridge/bridge_daemon` Sidecar）。
+> - **Antigravity CLI 终端** 无沙箱限制，既可用 MCP 工具，也可直接运行 `~/.gemini/config/plugins/agy-bridge/src/cli.mjs` 执行 `discoverCommand` / `pushCommand`。
 
 ---
 

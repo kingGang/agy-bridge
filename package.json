@@ -1,6 +1,6 @@
 {
   "name": "agy-bridge",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "type": "module",
   "private": true,
   "description": "Zero-setup cross-repository communication bridge across Antigravity (AGY), Claude Code, Cursor, Codex, and MCP agents.",

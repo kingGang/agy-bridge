@@ -64,9 +64,13 @@ export function getWatcherFilePath(conversationId) {
   return path.join(getWatchersDir(), `${slugify(conversationId)}.json`);
 }
 
-export function getLiveWatcherInfo(conversationId) {
-  if (!conversationId) return null;
-  const filePath = getWatcherFilePath(conversationId);
+export function getGuiSidecarWatcherFilePath() {
+  const { watchersDir } = getBridgeDir();
+  return path.join(watchersDir, '_agy_app_sidecar.json');
+}
+
+export function getGuiSidecarWatcherInfo() {
+  const filePath = getGuiSidecarWatcherFilePath();
   const info = safeReadJson(filePath);
   if (!info || !info.pid) return null;
   if (!isPidAlive(info.pid)) {
@@ -76,6 +80,28 @@ export function getLiveWatcherInfo(conversationId) {
     return null;
   }
   return info;
+}
+
+export function getLiveWatcherInfo(conversationId) {
+  if (!conversationId) return null;
+  const filePath = getWatcherFilePath(conversationId);
+  const info = safeReadJson(filePath);
+  if (info && info.pid) {
+    if (isPidAlive(info.pid)) {
+      return info;
+    }
+    try {
+      fs.unlinkSync(filePath);
+    } catch {}
+  }
+  const guiWatcher = getGuiSidecarWatcherInfo();
+  if (guiWatcher) {
+    const peer = resolvePeer(conversationId);
+    if (peer && peer.runtimeSurface === 'agy-app') {
+      return guiWatcher;
+    }
+  }
+  return null;
 }
 
 export function hasLiveSelfWatcher(conversationId) {
@@ -351,6 +377,7 @@ export function registerPeer({
   peerId,
   role,
   agentType,
+  runtimeSurface,
   repoPath,
   repoName,
   conversationId,
@@ -445,6 +472,7 @@ export function registerPeer({
 
   const mergedRole = role ?? fileExisting?.role ?? repoCfg.role ?? null;
   const mergedAgentType = agentType ?? fileExisting?.agentType ?? 'unknown';
+  const mergedRuntimeSurface = runtimeSurface ?? fileExisting?.runtimeSurface ?? null;
   const mergedRepoPath = cleanRepoPath ?? fileExisting?.repoPath ?? null;
   const mergedRepoName = derivedRepoName ?? fileExisting?.repoName ?? null;
   const mergedConversationId = shouldUpdateConv
@@ -507,6 +535,7 @@ export function registerPeer({
     safeId,
     role: mergedRole,
     agentType: mergedAgentType,
+    runtimeSurface: mergedRuntimeSurface,
     repoPath: mergedRepoPath,
     repoName: mergedRepoName,
     conversationId: mergedConversationId,

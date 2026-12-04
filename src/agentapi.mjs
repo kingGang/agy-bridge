@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  getBridgeDir,
   listPeers,
   registerPeer,
   resolvePeer,
@@ -174,6 +175,21 @@ export async function discoverAndSyncPeers({ pageSize = 25, maxMetadataLookups =
   let metadataLookups = 0;
   let discoveredCount = 0;
   const seenPrimaryRepo = new Set();
+  const bridgeRootNorm =
+    process.platform === 'win32'
+      ? path.resolve(getBridgeDir().root).toLowerCase()
+      : path.resolve(getBridgeDir().root);
+  const tmpRootNorm =
+    process.platform === 'win32'
+      ? path.resolve(os.tmpdir()).toLowerCase()
+      : path.resolve(os.tmpdir());
+  const skipTempWorkspaces = !bridgeRootNorm.startsWith(tmpRootNorm);
+  const envHint = `${process.env.ANTIGRAVITY_APP_DATA_DIR || ''} ${process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || ''}`.toLowerCase();
+  const callerSurface = envHint.includes('antigravity-cli')
+    ? 'agy-cli'
+    : envHint.includes('antigravity')
+      ? 'agy-app'
+      : undefined;
 
   for (const conv of topLevel) {
     const convId = String(conv.id);
@@ -196,6 +212,9 @@ export async function discoverAndSyncPeers({ pageSize = 25, maxMetadataLookups =
       process.platform === 'win32'
         ? path.resolve(workspacePath).toLowerCase()
         : path.resolve(workspacePath);
+    if (skipTempWorkspaces && repoKey.startsWith(tmpRootNorm)) {
+      continue;
+    }
     const isSecondaryForRepo = seenPrimaryRepo.has(repoKey);
     seenPrimaryRepo.add(repoKey);
 
@@ -203,6 +222,7 @@ export async function discoverAndSyncPeers({ pageSize = 25, maxMetadataLookups =
       repoPath: workspacePath,
       conversationId: convId,
       agentType: 'agy',
+      runtimeSurface: callerSurface,
       summary: title,
       runState,
       conversationUpdatedAt: updatedAt,
@@ -343,12 +363,14 @@ export async function tryNativePushForMessage(
 
   if (isCliSurface && !isMockTest && !isSameConversation && !isSameLsPort) {
     setMessageTargetConversation(message.id, convId);
+    const isTargetGuiApp = resolvedPeer?.runtimeSurface === 'agy-app';
     return {
       pushed: false,
       deliveryMode: 'awaiting_target_window_hook',
       targetConversationId: convId,
-      reason:
-        'Target CLI window does not have an active self-watcher yet (either closed or opened before global hooks were installed). Message is queued and will auto-deliver when that window runs a turn or restarts (`agy -c`).',
+      reason: isTargetGuiApp
+        ? 'Target project is open in Antigravity GUI App without an active bridge_daemon sidecar yet. Message is queued and will auto-deliver on its next turn (or enable the agy-bridge/bridge_daemon sidecar in Antigravity App for instant live push).'
+        : 'Target CLI window does not have an active self-watcher yet (either closed or opened before global hooks were installed). Message is queued and will auto-deliver when that window runs a turn or restarts (`agy -c`).',
     };
   }
 

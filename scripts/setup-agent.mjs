@@ -220,7 +220,7 @@ function setupAgy({ srcDir, apply, remove }) {
     } catch {}
 
     fs.mkdirSync(pluginDest, { recursive: true });
-    const dirsToCopy = ['assets', 'docs', 'rules', 'scripts', 'skills', 'src'];
+    const dirsToCopy = ['assets', 'docs', 'rules', 'scripts', 'sidecars', 'skills', 'src'];
     const filesToCopy = [
       'hooks.json',
       'mcp_config.json',

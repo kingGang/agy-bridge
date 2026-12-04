@@ -1341,7 +1341,7 @@ if (args[0] === 'agentapi' && args[1] === 'send-message') {
     assert.equal(hookWithWatcher.code, 0);
     assert.deepEqual(JSON.parse(hookWithWatcher.stdout), {});
 
-    // Whereas for an unwatched conversation, hook.mjs injects the one-time watch-self --foreground bootstrap
+    // Whereas for an unwatched CLI conversation, hook.mjs injects the one-time watch-self --foreground bootstrap
     const hookWithoutWatcher = await runNodeScript(
       HOOK_PATH,
       [],
@@ -1349,6 +1349,7 @@ if (args[0] === 'agentapi' && args[1] === 'send-message') {
         stdinJson: {
           hookEventName: 'SessionStart',
           conversationId: 'conv-unwatched-tui',
+          transcriptPath: 'C:/Users/Test/.gemini/antigravity-cli/brain/conv-unwatched-tui/transcript.jsonl',
           workspacePaths: [senderRepo],
           cwd: senderRepo,
         },
@@ -1366,6 +1367,34 @@ if (args[0] === 'agentapi' && args[1] === 'send-message') {
     assert.ok(
       bootOut.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('watch-self --foreground')
     );
+
+    // And for an Antigravity 2.0 GUI App conversation ('antigravity/'), hook.mjs sets runtimeSurface='agy-app'
+    // and NEVER injects run_command watch-self (avoiding GUI sandbox EPERM)
+    const guiRepo = path.join(env.dir, 'punk-douzi');
+    fs.mkdirSync(guiRepo, { recursive: true });
+    const hookGuiApp = await runNodeScript(
+      HOOK_PATH,
+      [],
+      {
+        stdinJson: {
+          hookEventName: 'SessionStart',
+          conversationId: 'conv-gui-douzi',
+          transcriptPath: 'C:/Users/Test/.gemini/antigravity/brain/conv-gui-douzi/transcript.jsonl',
+          workspacePaths: [guiRepo],
+          cwd: guiRepo,
+        },
+        env: {
+          AGY_BRIDGE_DIR: env.dir,
+          AGY_BRIDGE_DISABLE_WATCHER: '0',
+          AGY_BRIDGE_ENABLE_WATCHER: '1',
+          ANTIGRAVITY_LS_ADDRESS: '',
+          ANTIGRAVITY_CSRF_TOKEN: '',
+        },
+      }
+    );
+    assert.equal(hookGuiApp.code, 0);
+    assert.deepEqual(JSON.parse(hookGuiApp.stdout), {});
+    assert.equal(resolvePeer('punk-douzi')?.runtimeSurface, 'agy-app');
   } finally {
     watcherChild.kill();
     await new Promise((r) => setTimeout(r, 100));

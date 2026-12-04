@@ -129,7 +129,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 <body>
   <header>
     <h1><span class="dot" id="sse-dot"></span> AGY Bridge Dashboard</h1>
-    <div class="meta" id="bus-dir">Loading...</div>
+    <div style="display:flex;align-items:center;gap:12px;">
+      <div class="meta" id="bus-dir">Loading...</div>
+      <button type="button" class="secondary" id="refresh-btn" style="margin-top:0;padding:5px 10px;font-size:12px;">刷新</button>
+    </div>
   </header>
   <div class="grid">
     <div>
@@ -168,14 +171,19 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       document.getElementById('bus-dir').textContent = 'Bus: ' + (state.bridgeDir || '');
       const peers = state.peers || [];
       document.getElementById('peer-count').textContent = peers.length;
-      document.getElementById('peers').innerHTML = peers.length ? peers.map(p =>
-        '<div class="peer">' +
+      document.getElementById('peers').innerHTML = peers.length ? peers.map(p => {
+        const surf = p.runtimeSurface === 'agy-app' ? 'AGY GUI' : p.runtimeSurface === 'agy-cli' ? 'AGY CLI' : (p.agentType || 'unknown');
+        const liveDot = p.watcherAlive
+          ? '<span class="badge done" style="margin-left:4px;">● 实时监听</span>'
+          : '';
+        return '<div class="peer">' +
           '<div class="peer-head"><strong>' + esc(p.peerId) + '</strong>' +
-          '<span class="badge ' + esc(p.agentType || 'unknown') + '">' + esc(p.agentType || 'unknown') + '</span></div>' +
+          '<div><span class="badge ' + esc(p.agentType || 'unknown') + '">' + esc(surf) + '</span>' + liveDot + '</div></div>' +
           '<div class="meta">' + esc(p.repoPath || p.repoName || '-') + '</div>' +
+          (p.summary ? '<div class="meta" style="color:#d1d5db;">' + esc(p.summary) + '</div>' : '') +
           '<div class="meta">pending: ' + (p.pendingCount||0) + ' | pushed: ' + (p.pushedCount||0) + ' | delivered: ' + (p.deliveredCount||0) + '</div>' +
-        '</div>'
-      ).join('') : '<div class="meta">No peers registered yet.</div>';
+        '</div>';
+      }).join('') : '<div class="meta">No peers registered yet.</div>';
 
       const msgs = state.messages || [];
       document.getElementById('msg-count').textContent = msgs.length;
@@ -217,11 +225,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         statusEl.textContent = 'Error: ' + err.message;
       }
     });
+    document.getElementById('refresh-btn').addEventListener('click', () => refresh());
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refresh();
+    });
     refresh();
-    const es = new EventSource('/api/events');
-    es.addEventListener('state', (ev) => render(JSON.parse(ev.data)));
-    es.onerror = () => { document.getElementById('sse-dot').style.background = '#fbbf24'; };
-    es.onopen = () => { document.getElementById('sse-dot').style.background = '#34d399'; };
+    setInterval(refresh, 4000);
+    let es = null;
+    function connectSse() {
+      if (es) { try { es.close(); } catch {} }
+      es = new EventSource('/api/events');
+      es.addEventListener('state', (ev) => render(JSON.parse(ev.data)));
+      es.onerror = () => { document.getElementById('sse-dot').style.background = '#fbbf24'; };
+      es.onopen = () => { document.getElementById('sse-dot').style.background = '#34d399'; refresh(); };
+    }
+    connectSse();
   </script>
 </body>
 </html>`;
@@ -295,7 +313,7 @@ export function createDashboardServer() {
       };
       pushSnapshot();
 
-      const { peersDir, messagesDir } = getBridgeDir();
+      const { peersDir, messagesDir, watchersDir } = getBridgeDir();
       let debounce = null;
       const schedulePush = () => {
         if (debounce) clearTimeout(debounce);
@@ -303,7 +321,7 @@ export function createDashboardServer() {
       };
 
       const watchers = [];
-      for (const dir of [peersDir, messagesDir]) {
+      for (const dir of [peersDir, messagesDir, watchersDir]) {
         try {
           watchers.push(fs.watch(dir, schedulePush));
         } catch {}
